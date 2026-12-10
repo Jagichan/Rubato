@@ -1,12 +1,12 @@
 # Rubato
 Rubato is a premium Windows utility designed to give your MIDI a pulse.
 
-# Rubato  (version 1.4.0)
+# Rubato  (version 1.6.0)
 *Because music happens between the lines.*
 
 Designed and Engineered : O.Jagannatha Rao (JagiChan)
 
-Coded using Claude AI : Model Sonnet 5.5 and Gemini 3.1
+Coded and tested : Manually + Claude AI (Sonnet 5.5) + Gemini Pro 3.1
 
 Splash screen, icons and some text write-up including this readme was created using ChatGPT.
 
