@@ -1,7 +1,7 @@
 # Rubato
 Rubato is a premium Windows utility designed to give your MIDI a pulse.
 
-# Rubato  (version 1.6.0)
+# Rubato  (version 1.7.0)
 *Because music happens between the lines.*
 
 Designed and Engineered : O.Jagannatha Rao (JagiChan)
@@ -98,7 +98,9 @@ behaviours plus playing practice (sax scoops and fall-offs, violin vibrato and p
     Rubato/        midi_core.h  song model, SMF reader/writer, tempo map     (no Windows code)
                    midi_fx.h    effects, phrase detection, chains, ranges   (no Windows code)
                    player.h     winmm playback (selection loop, live volume/pan)
+                   version.h    the version details of the program
+                   factory_gestures.h  the factory tuned presets based on human played instrument 
                    main.cpp     window, multi-track view, MFX Chain dialog, presets, About
                    Rubato.rc, rubato.ico   application icon and version information
-    samples/       the reference files used to train the presets.
+    Rubato_demo_midi/  The raw midi files which can be used to test the various effects.       
     Presets/       (created next to Rubato.exe when you save a preset; *.rps text files)
