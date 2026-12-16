@@ -18,16 +18,36 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="main.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="main.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
-    <ResourceCompile Include="Rubato.rc"><Filter>Resource Files</Filter></ResourceCompile>
-    <Image Include="rubato.ico"><Filter>Resource Files</Filter></Image>
-    <None Include="splash_screen.jpg"><Filter>Resource Files</Filter></None>
+    <ResourceCompile Include="Rubato.rc">
+      <Filter>Resource Files</Filter>
+    </ResourceCompile>
+    <Image Include="rubato.ico">
+      <Filter>Resource Files</Filter>
+    </Image>
+    <None Include="splash_screen.jpg">
+      <Filter>Resource Files</Filter>
+    </None>
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="midi_core.h"><Filter>Header Files\Engine (platform independent)</Filter></ClInclude>
-    <ClInclude Include="midi_fx.h"><Filter>Header Files\Engine (platform independent)</Filter></ClInclude>
-    <ClInclude Include="player.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="midi_core.h">
+      <Filter>Header Files\Engine (platform independent)</Filter>
+    </ClInclude>
+    <ClInclude Include="midi_fx.h">
+      <Filter>Header Files\Engine (platform independent)</Filter>
+    </ClInclude>
+    <ClInclude Include="player.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="factory_gestures.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="version.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
   </ItemGroup>
 </Project>

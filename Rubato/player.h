@@ -16,7 +16,7 @@
 #include <algorithm>
 #include "midi_core.h"
 
-#define WM_PLAYER_DONE (WM_APP + 1)
+constexpr UINT WM_PLAYER_DONE = WM_APP + 1;
 
 class Player {
 public:
@@ -84,8 +84,8 @@ public:
 
 private:
     struct PEv {
-        double ms; int prio;
-        uint32_t msg;                  // packed short message (0 + empty sysex == dead)
+        double ms = 0.0; int prio = 0;
+        uint32_t msg = 0;                  // packed short message (0 + empty sysex == dead)
         std::vector<uint8_t> sysex;    // complete sysex bytes if non-empty
     };
 
@@ -156,38 +156,52 @@ private:
             h.lpData = (LPSTR)buf.data();
             h.dwBufferLength = (DWORD)buf.size();
             h.dwBytesRecorded = (DWORD)buf.size();
-            if (midiOutPrepareHeader(hOut_, &h, sizeof h) == MMSYSERR_NOERROR) {
+            EnterCriticalSection(&cs_);
+            if (hOut_ && midiOutPrepareHeader(hOut_, &h, sizeof h) == MMSYSERR_NOERROR) {
                 if (midiOutLongMsg(hOut_, &h, sizeof h) == MMSYSERR_NOERROR) {
-                    for (int i = 0; i < 500 && !(h.dwFlags & MHDR_DONE); i++) Sleep(1);
+                    LeaveCriticalSection(&cs_);
+                    for (int i = 0; i < 500 && (h.dwFlags & MHDR_DONE) == 0; i++) Sleep(1);
+                    EnterCriticalSection(&cs_);
                 }
-                midiOutUnprepareHeader(hOut_, &h, sizeof h);
+                if (hOut_) midiOutUnprepareHeader(hOut_, &h, sizeof h);
             }
+            LeaveCriticalSection(&cs_);
         } else if (e.msg) {
             EnterCriticalSection(&cs_);
-            midiOutShortMsg(hOut_, e.msg);
+            if (hOut_) midiOutShortMsg(hOut_, e.msg);
             LeaveCriticalSection(&cs_);
         }
     }
 
     void AllNotesOff() {
-        for (int ch = 0; ch < 16; ch++) {
-            midiOutShortMsg(hOut_, (DWORD)(0xB0 | ch) | (64u << 8));    // sustain off
-            midiOutShortMsg(hOut_, (DWORD)(0xB0 | ch) | (123u << 8));   // all notes off
+        EnterCriticalSection(&cs_);                  // SendLive() (UI thread) uses the same handle under this lock
+        if (hOut_) {
+            for (int ch = 0; ch < 16; ch++) {
+                midiOutShortMsg(hOut_, (DWORD)(0xB0 | ch) | (64u << 8));    // sustain off
+                midiOutShortMsg(hOut_, (DWORD)(0xB0 | ch) | (123u << 8));   // all notes off
+                // leave the channel neutral: a stop in the middle of a scoop or a release tail must not leave the next
+                // pass (loop, restart, live audition) out of tune or nearly silent
+                midiOutShortMsg(hOut_, (DWORD)(0xE0 | ch) | (0u << 8) | (64u << 16));   // pitch bend centre
+                midiOutShortMsg(hOut_, (DWORD)(0xB0 | ch) | (1u << 8));                  // modulation 0
+                midiOutShortMsg(hOut_, (DWORD)(0xB0 | ch) | (2u << 8) | (127u << 16));   // breath full
+                midiOutShortMsg(hOut_, (DWORD)(0xB0 | ch) | (11u << 8) | (127u << 16));  // expression full
+            }
         }
+        LeaveCriticalSection(&cs_);
     }
 
     void Run() {
         timeBeginPeriod(1);
-        LARGE_INTEGER freq; QueryPerformanceFrequency(&freq);
+        LARGE_INTEGER freq = {}; QueryPerformanceFrequency(&freq);
         bool firstPass = true, again = false;
         do {
             if (!firstPass) BuildSchedule(loopStart_);               // later passes start at the loop start
             firstPass = false;
             bool hitSelEnd = false;
             for (const PEv& e : pre_) Send(e);
-            LARGE_INTEGER t0; QueryPerformanceCounter(&t0);
+            LARGE_INTEGER t0 = {}; QueryPerformanceCounter(&t0);
             auto nowMs = [&]() {
-                LARGE_INTEGER t; QueryPerformanceCounter(&t);
+                LARGE_INTEGER t = {}; QueryPerformanceCounter(&t);
                 return (double)(t.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart;
             };
             size_t i = 0;

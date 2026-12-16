@@ -1,17 +1,45 @@
-// Resource script of Rubato: application icon and version information.
-#include <windows.h>
+// Microsoft Visual C++ generated resource script.
+//
+#include "resource.h"
+/////////////////////////////////////////////////////////////////////////////
+// English (United Kingdom) resources
 
-// The lowest icon ID is the one Explorer shows for Rubato.exe; main.cpp loads the same icon as resource 1.
-1 ICON "rubato.ico"
+#if !defined(AFX_RESOURCE_DLL) || defined(AFX_TARG_ENG)
+LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_UK
+#pragma code_page(1252)
 
-// Start-up splash picture (JPEG), loaded by main.cpp as RCDATA resource 2.
-2 RCDATA "splash_screen.jpg"
+/////////////////////////////////////////////////////////////////////////////
+//
+// Icon
+//
+
+// Icon with lowest ID value placed first to ensure application icon
+// remains consistent on all systems.
+1                       ICON                    "rubato.ico"
+
+
+/////////////////////////////////////////////////////////////////////////////
+//
+// RCDATA
+//
+
+2                       RCDATA                  "splash_screen.jpg"
+
+
+/////////////////////////////////////////////////////////////////////////////
+//
+// Version
+//
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,4,0,0
- PRODUCTVERSION 1,4,0,0
+ FILEVERSION 1,7,0,0
+ PRODUCTVERSION 1,7,0,0
  FILEFLAGSMASK 0x3fL
+#ifdef _DEBUG
+ FILEFLAGS 0x1L
+#else
  FILEFLAGS 0x0L
+#endif
  FILEOS 0x40004L
  FILETYPE 0x1L
  FILESUBTYPE 0x0L
@@ -22,12 +50,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Jagannatha Rao (JagiChan)"
             VALUE "FileDescription", "Rubato - MIDI humanizer"
-            VALUE "FileVersion", "1.4.0.0"
+            VALUE "FileVersion", "1.7.0.0"
             VALUE "InternalName", "Rubato"
             VALUE "LegalCopyright", "Copyright (C) 2026 O.Jagannatha Rao. GNU General Public License v3 or later"
             VALUE "OriginalFilename", "Rubato.exe"
             VALUE "ProductName", "Rubato"
-            VALUE "ProductVersion", "1.4.0.0"
+            VALUE "ProductVersion", "1.7.0.0"
         END
     END
     BLOCK "VarFileInfo"
@@ -35,3 +63,44 @@ BEGIN
         VALUE "Translation", 0x409, 1200
     END
 END
+
+
+#ifdef APSTUDIO_INVOKED
+/////////////////////////////////////////////////////////////////////////////
+//
+// TEXTINCLUDE
+//
+
+1 TEXTINCLUDE 
+BEGIN
+    "resource.h\0"
+END
+
+2 TEXTINCLUDE 
+BEGIN
+    "\0"
+END
+
+3 TEXTINCLUDE 
+BEGIN
+    "\r\n"
+    "\0"
+END
+
+#endif    // APSTUDIO_INVOKED
+
+#endif    // English (United Kingdom) resources
+/////////////////////////////////////////////////////////////////////////////
+
+
+
+#ifndef APSTUDIO_INVOKED
+/////////////////////////////////////////////////////////////////////////////
+//
+// Generated from the TEXTINCLUDE 3 resource.
+//
+
+
+/////////////////////////////////////////////////////////////////////////////
+#endif    // not APSTUDIO_INVOKED
+

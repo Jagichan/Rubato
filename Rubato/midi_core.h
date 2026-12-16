@@ -46,6 +46,7 @@ struct PhraseCfg {
 struct Song {
     int format = 1;
     int ppq = 480;
+    int tickScale = 1;            // >1 when ReadSMF made a coarse file finer (all ticks were multiplied by this)
     double bendRange = 2.0;       // pitch-bend range in semitones (runtime setting, not stored in the file)
     mutable PhraseCfg phrase;     // runtime setting used while a chain is processed
     std::vector<Track> tracks;
@@ -91,9 +92,9 @@ public:
     bool VLQ(uint32_t& v) {
         v = 0;
         for (int i = 0; i < 4; i++) {
-            uint8_t b; if (!U8(b)) return false;
+            uint8_t b = 0; if (!U8(b)) return false;
             v = (v << 7) | (b & 0x7F);
-            if (!(b & 0x80)) return true;
+            if ((b & 0x80) == 0) return true;
         }
         return false;
     }
@@ -112,15 +113,15 @@ inline void ParseTrack(const uint8_t* d, size_t n, Track& t) {
     uint8_t running = 0;
     bool gotEnd = false;
     while (!r.Eof()) {
-        uint32_t delta;
+        uint32_t delta = 0;
         if (!r.VLQ(delta)) break;
         tick += delta;
-        uint8_t b;
+        uint8_t b = 0;
         if (!r.U8(b)) break;
 
         Event e; e.tick = tick;
         if (b == 0xFF) {                              // meta event
-            uint8_t type; uint32_t len;
+            uint8_t type = 0; uint32_t len = 0;
             if (!r.U8(type) || !r.VLQ(len)) break;
             std::vector<uint8_t> data;
             if (!r.Bytes(data, len)) break;
@@ -128,16 +129,17 @@ inline void ParseTrack(const uint8_t* d, size_t n, Track& t) {
             if (type == 0x2F) { t.endTick = tick; gotEnd = true; break; }
             e.status = 0xFF; e.d1 = type; e.data = std::move(data);
         } else if (b == 0xF0 || b == 0xF7) {          // sysex
-            uint32_t len;
+            uint32_t len = 0;
             if (!r.VLQ(len)) break;
             std::vector<uint8_t> data;
             if (!r.Bytes(data, len)) break;
             running = 0;
             e.status = b; e.data = std::move(data);
         } else {                                      // channel / system common
-            uint8_t status, d1;
+            uint8_t status = 0, d1 = 0;
             if (b & 0x80) {
                 if (b >= 0xF1) {                      // system common/realtime: skip
+                    if (b < 0xF8) running = 0;        // system common messages (F1-F6) cancel running status, real-time ones do not
                     int skip = (b == 0xF2) ? 2 : ((b == 0xF1 || b == 0xF3) ? 1 : 0);
                     if (!r.Skip(skip)) break;
                     continue;
@@ -170,7 +172,7 @@ inline bool ReadSMF(const std::vector<uint8_t>& buf, Song& song, std::wstring& e
 
     ByteReader r(buf.data() + base, buf.size() - base);
     r.Skip(4);
-    uint32_t hlen; uint16_t fmt, ntrk, div;
+    uint32_t hlen = 0; uint16_t fmt = 0, ntrk = 0, div = 0;
     if (!r.U32(hlen) || !r.U16(fmt) || !r.U16(ntrk) || !r.U16(div) || hlen < 6) {
         err = L"Corrupt MIDI header."; return false;
     }
@@ -192,6 +194,18 @@ inline bool ReadSMF(const std::vector<uint8_t>& buf, Song& song, std::wstring& e
         r.Skip(avail);
     }
     if (song.tracks.empty()) { err = L"The file contains no tracks."; return false; }
+    // A coarse time base (e.g. 96 or 120 ticks per quarter note) makes a tick 5-10 ms long, so millisecond effects
+    // (Strum 3 ms, Humanize 1-2 ms ...) would round to nothing. Make the grid finer: every position is multiplied
+    // by a whole number so that the music is unchanged and one tick is at most a few ms.
+    if (song.ppq < 480) {
+        const uint32_t f = (uint32_t)((480 + song.ppq - 1) / song.ppq);
+        uint32_t mx = 0;
+        for (const Track& t : song.tracks) { mx = std::max(mx, t.endTick); for (const Event& e : t.events) mx = std::max(mx, e.tick); }
+        if (f > 1 && (uint64_t)mx * f < 0xFFFFFFF0ull) {
+            for (Track& t : song.tracks) { t.endTick *= f; for (Event& e : t.events) e.tick *= f; }
+            song.ppq *= (int)f; song.tickScale = (int)f;
+        }
+    }
     return true;
 }
 
@@ -199,7 +213,7 @@ inline bool ReadSMF(const std::vector<uint8_t>& buf, Song& song, std::wstring& e
 inline void PutU16(std::vector<uint8_t>& o, uint32_t v) { o.push_back((uint8_t)(v >> 8)); o.push_back((uint8_t)v); }
 inline void PutU32(std::vector<uint8_t>& o, uint32_t v) { PutU16(o, v >> 16); PutU16(o, v & 0xFFFF); }
 inline void PutVLQ(std::vector<uint8_t>& o, uint32_t v) {
-    uint8_t tmp[5]; int n = 0;
+    uint8_t tmp[5] = {}; int n = 0;
     tmp[n++] = v & 0x7F;
     while (v >>= 7) tmp[n++] = (uint8_t)((v & 0x7F) | 0x80);
     while (n--) o.push_back(tmp[n]);
@@ -355,7 +369,7 @@ inline bool SplitFormat0(Song& s) {
     if (nUsed == 0) return false;
 
     std::vector<Track> out(1 + (size_t)nUsed);
-    int slot[16]; int k = 1;
+    int slot[16] = {}; int k = 1;
     for (int c = 0; c < 16; c++) slot[c] = used[c] ? k++ : -1;
     for (const Event& e : src.events) {
         if (e.IsChannel()) out[(size_t)slot[e.status & 0x0F]].events.push_back(e);
@@ -385,16 +399,27 @@ inline void ExtractNotes(const Track& t, std::vector<Note>& notes, std::vector<E
     last = std::max(last, t.endTick);
 
     const uint32_t OPEN = 0xFFFFFFFFu;
-    std::vector<std::deque<size_t>> open(16 * 128);
+    // One first-in-first-out queue of still open notes per channel and key.  The queues are linked lists inside one vector
+    // (head / tail / next), so no heap block is allocated per key (this function runs very often).
+    const size_t base0 = notes.size();
+    std::vector<int> head(16 * 128, -1), tail(16 * 128, -1);
+    std::vector<int> nxt;
+    nxt.reserve(t.events.size() / 2 + 1);
     for (const Event& e : t.events) {
         if (e.IsNoteOn()) {
             Note n{ e.tick, OPEN, (uint8_t)(e.status & 0x0F), (uint8_t)(e.d1 & 0x7F), e.d2, 64 };
             notes.push_back(n);
-            open[n.ch * 128 + n.key].push_back(notes.size() - 1);
+            const int id = (int)(notes.size() - base0) - 1, k = n.ch * 128 + n.key;
+            nxt.push_back(-1);
+            if (tail[k] < 0) head[k] = id; else nxt[(size_t)tail[k]] = id;
+            tail[k] = id;
         } else if (e.IsNoteOff()) {
-            auto& q = open[(e.status & 0x0F) * 128 + (e.d1 & 0x7F)];
-            if (!q.empty()) {
-                Note& n = notes[q.front()]; q.pop_front();
+            const int k = (e.status & 0x0F) * 128 + (e.d1 & 0x7F);
+            const int id = head[k];
+            if (id >= 0) {
+                head[k] = nxt[(size_t)id];
+                if (head[k] < 0) tail[k] = -1;
+                Note& n = notes[base0 + (size_t)id];
                 n.end = std::max(e.tick, n.start); n.offvel = e.d2;
             }
         } else {
@@ -407,8 +432,45 @@ inline void ExtractNotes(const Track& t, std::vector<Note>& notes, std::vector<E
     }
 }
 
-inline void RebuildTrack(Track& t, const std::vector<Note>& notes, const std::vector<Event>& others) {
+// A synthesizer keeps ONE on/off state per key.  When an effect jitters two notes of the same key (Humanize, Strum,
+// release hold ...) so that the first note ends a few ticks AFTER the next one has started, the late Note-Off of the
+// first note switches the NEW note off again, and the long sustained note that follows is never heard ("choked").
+// This makes the notes of one channel and key strictly sequential: an earlier note is cut at the start of the next one
+// (it still ends exactly where the next one begins, so the sound stays legato).  Two notes that start on the same tick
+// are merged into the longer one.  Notes of different keys are never touched.
+inline void ResolveSameKeyOverlaps(std::vector<Note>& notes) {
+    if (notes.size() < 2) return;
+    std::vector<size_t> ord(notes.size());
+    for (size_t i = 0; i < ord.size(); i++) ord[i] = i;
+    std::stable_sort(ord.begin(), ord.end(), [&](size_t a, size_t b) {
+        if (notes[a].ch != notes[b].ch) return notes[a].ch < notes[b].ch;
+        if (notes[a].key != notes[b].key) return notes[a].key < notes[b].key;
+        return notes[a].start < notes[b].start;
+    });
+    std::vector<char> dead(notes.size(), 0);
+    size_t prev = ord[0];
+    for (size_t k = 1; k < ord.size(); k++) {
+        const size_t cur = ord[k];
+        Note& a = notes[prev]; Note& b = notes[cur];
+        if (a.ch != b.ch || a.key != b.key) { prev = cur; continue; }
+        if (a.end > b.start) {
+            if (b.start <= a.start) {                       // same start tick: one note, the longer / louder one
+                a.end = std::max(a.end, b.end); a.vel = std::max(a.vel, b.vel);
+                dead[cur] = 1; continue;                    // 'prev' stays
+            }
+            a.end = b.start;                                // cut the earlier note where the next one starts
+        }
+        prev = cur;
+    }
+    size_t o = 0;
+    for (size_t i = 0; i < notes.size(); i++) if (!dead[i]) notes[o++] = notes[i];
+    notes.resize(o);
+}
+
+inline void RebuildTrack(Track& t, const std::vector<Note>& notesIn, const std::vector<Event>& others) {
     t.events = others;
+    std::vector<Note> notes = notesIn;
+    ResolveSameKeyOverlaps(notes);
     for (const Note& n : notes) {
         Event on;  on.tick = n.start; on.status = 0x90 | n.ch; on.d1 = n.key; on.d2 = n.vel ? n.vel : 1;
         Event off; off.tick = n.end;  off.status = 0x80 | n.ch; off.d1 = n.key; off.d2 = n.offvel;
