@@ -4,14 +4,14 @@
 
 *Because music happens between the lines.*
 
-Designed and Engineered: Jagannatha Rao (JagiChan) - Coded Manually and used AI to help fix bugs and do some iterative testing. Lots of new features added, bugs fixed and improved the workflow. Download and try it out.
+Designed and Engineered: Jagannatha Rao (JagiChan) - Coded Manually and used AI to help with the iterative testing and hard to find bugs. Lots of new features added, bugs fixed and improved the workflow. Download and try it, you'll love the new interface and workflow.
 
 **Price:** Hippyware, free for private and commercial use.
 
 **License:** Open source MIT licensed (see LICENSE, https://opensource.org/license/mit). Clone it, fork it, rip it apart,
 rebuild it, I don't care. If you find a bug, open an issue. If you want to add a feature, PRs are welcome.
 
-**Source code:** Open Source, Go Break It. The whole thing is on GitHub: https://github.com/Rubato/
+**Source code:** It's Open Source, Go Break It. The whole thing is on GitHub: https://github.com/Rubato/
 
 If you like it: https://buymeacoffee.com/jagichan
 
