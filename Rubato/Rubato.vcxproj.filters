@@ -40,6 +40,21 @@
     <ClInclude Include="midi_fx.h">
       <Filter>Header Files\Engine (platform independent)</Filter>
     </ClInclude>
+    <ClInclude Include="fx\fx_overrides.h">
+      <Filter>Header Files\Engine (platform independent)</Filter>
+    </ClInclude>
+    <ClInclude Include="favorites.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="settings.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="inspector.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="presets_factory.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="player.h">
       <Filter>Header Files</Filter>
     </ClInclude>

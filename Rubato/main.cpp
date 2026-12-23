@@ -1,3 +1,18 @@
+// Copyright (C) 2026 O.Jagannatha Rao (JagiChan)
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+//
 // Rubato - a native Win32 MIDI file processor (humanizes MIDI files so they sound played, not programmed).
 //
 //   * multi-track view: track list (M / S / channel / patch / FX / volume) with a coloured strip per track,
@@ -39,6 +54,9 @@
 #include "midi_fx.h"
 #include "player.h"
 #include "factory_gestures.h"
+#include "favorites.h"
+#include "settings.h"
+#include "inspector.h"
 
 #ifdef _MSC_VER
 #pragma comment(lib, "user32.lib")
@@ -63,8 +81,8 @@ static const wchar_t* ARR_CLASS   = L"RubatoArrange";
 static const wchar_t* DLG_CLASS   = L"RubatoChainDlg";
 
 enum {
-    ID_OPEN = 101, ID_SAVE, ID_EXIT, ID_UNDO, ID_COMMITALL, ID_BYPASS, ID_CHAIN, ID_COPYALL, ID_LEARN_PRESET, ID_HELP, ID_ABOUT, ID_SELCLEAR,
-    ID_PLAY = 120, ID_STOP, ID_HOME, ID_LOOP,
+    ID_OPEN = 101, ID_SAVE, ID_EXIT, ID_UNDO, ID_COMMITALL, ID_BYPASS, ID_CHAIN, ID_COPYALL, ID_LEARN_PRESET, ID_HELP, ID_ABOUT, ID_SELCLEAR, ID_REDO,
+    ID_PLAY = 120, ID_STOP, ID_HOME, ID_LOOP, ID_PANIC,
     ID_GHOST = 130, ID_TRK_BIGGER, ID_TRK_SMALLER, ID_ZOOMIN, ID_ZOOMOUT,
     ID_LANE0 = 140,                       // ID_LANE0 .. ID_LANE0 + 5
     ID_DEV = 150, ID_BEND, ID_TOOLBAR, ID_ARRANGE,
@@ -88,6 +106,8 @@ enum {
     IDC_SPINFROM = 380, IDC_SPINTO, ID_BENDSPIN,
     IDC_ZONECMB = 390, IDC_ZADD, IDC_ZDEL, IDC_ZFROM, IDC_ZTO, IDC_SPINZFROM, IDC_SPINZTO, IDC_TRANSP, IDC_INTENSITY, IDC_SPININT, IDC_BYPASSOFF = 9110
 };
+// v1.8.0: Korg Style menu and format 1 export
+enum { ID_KORG_ALLMK = 1500, ID_KORG_MK0 = 1501 /* .. 1512 */, ID_KORG_CHANNELS = 1530, ID_KORG_SEAMS = 1531, ID_KORG_ALLMK12 = 1532, ID_EXPORT1 = 1520, IDC_CCCMB0 = 9211 };
 
 // ===========================================================================
 //  Data
@@ -115,7 +135,8 @@ struct Marker { uint32_t tick = 0; std::string text; };            // text marke
 struct Snapshot {
     mc::Song base; std::vector<Chain> chains;
     std::vector<std::vector<Zone> > zones;
-    std::vector<char> muted, solo; std::vector<int> trkVol, trkPan, trkProg; std::vector<double> trkIntensity; // so that deleting a track can be undone
+    std::vector<char> muted, solo, trkBypass; std::vector<int> trkVol, trkPan, trkProg; std::vector<double> trkIntensity; // so that deleting a track can be undone
+    std::vector<mc::TrackOverrides> overrides;
 };
 struct PresetEntry { std::wstring category, label, path; Chain items; bool user = false; };
 
@@ -133,11 +154,12 @@ struct DlgState {
     HWND up = NULL, down = NULL, rbAll = NULL, rbExc = NULL, rbUse = NULL, lblFrom = NULL, edFrom = NULL;
     HWND lblTo = NULL, edTo = NULL, reroll = NULL, desc = NULL;
     HWND lbl[mc::FX_MAXP] = {}, ed[mc::FX_MAXP] = {};
+    HWND cmb[2] = {};                // CC Remapper: Source / Destination drop-down lists (replace the number boxes of parameters 1 and 2)
     int  track = -1, focusParam = -1;
     HWND zoneCmb = NULL, zlblFrom = NULL, zedFrom = NULL, zlblTo = NULL, zedTo = NULL, zspinFrom = NULL, zspinTo = NULL;
     HWND zadd = NULL, zdel = NULL, zlbl = NULL, transp = NULL, lblInt = NULL, edInt = NULL, spinInt = NULL;
     int  zone = -1;                  // section being edited: -1 = whole track
-    bool transparent = true;         // see-through while the mouse is outside
+    bool transparent = true;         // checked: always see-through, whatever the mouse does
     bool refreshing = false;
     HWND fromSel = NULL;
     BYTE alpha = 255;                // current opacity of the (see-through) dialog
@@ -152,7 +174,7 @@ struct DlgState {
 struct App {
     HWND hwnd = NULL, hTb = NULL, hArr = NULL, hDev = NULL, hBend = NULL, hLoop = NULL;
     HWND hStatus = NULL, hProc = NULL, hGhost = NULL, hLblDev = NULL, hLblBend = NULL, hLblTrk = NULL;
-    HWND hBtnHome = NULL, hBtnPlay = NULL, hBtnStop = NULL, hTrkMinus = NULL, hTrkPlus = NULL;
+    HWND hBtnHome = NULL, hBtnPlay = NULL, hBtnStop = NULL, hBtnPanic = NULL, hTrkMinus = NULL, hTrkPlus = NULL;
     HWND hZoomMinus = NULL, hZoomPlus = NULL, hLblZoom = NULL, hBendSpin = NULL;
     HWND hLane[LANE_COUNT] = {};
     HMENU hMenu = NULL;
@@ -165,12 +187,16 @@ struct App {
     std::vector<Chain> chains;            // one effect chain per track
     std::vector<std::vector<Zone> > zones;   // sections of every track (own bar range and chain each)
     std::vector<char> muted, solo;
+    std::vector<char> trkBypass;          // per-track A/B bypass (1 = A/original raw, 0 = B/processed wet)
     std::vector<int> trkVol, trkPan;      // mixer overrides per track (-1 = as in the file)
     std::vector<int> trkProg;             // instrument (General MIDI program) chosen in the Patch column (-1 = as in the file)
     std::vector<double> trkIntensity;     // master Intensity % macro per track (0..200, default 100)
+    std::vector<mc::TrackOverrides> overrides; // non-destructive graphical curve overrides per track
+    RubatoSettings::ViewPrefs viewPrefs;  // portable Rubato.ini view settings
     std::vector<mc::TempoSeg> tempo;
-    std::vector<Snapshot> undo;
+    std::vector<Snapshot> undo, redo;
     std::vector<PresetEntry> presets;
+    FavoriteStore favorites;
     std::wstring path;                    // the MIDI file the song came from
     std::wstring projPath;                // the .rpj project file (empty = not saved yet)
     std::vector<Marker> markers;          // Marker Track
@@ -191,9 +217,9 @@ static bool g_rich = false;               // the rich-text control (Msftedit.dll
 // ===========================================================================
 static const int INFOH = 86, HDRH = 20, TOPH = INFOH + HDRH, RULH = 20;      // info panel (two rows of graph values), header, ruler
 static const int MRKH = 24, TRKTOP = TOPH + MRKH;                             // the fixed Marker Track row sits between the ruler and the tracks
-static const int NCOL = 9;                                                    // N Name Mute Solo Ch Patch FX Vol Pan
-static int COLW[NCOL] = { 24, 92, 40, 40, 26, 96, 40, 52, 56 };               // column widths (drag the header dividers to change)
-static const int COLMIN[NCOL] = { 18, 40, 34, 34, 22, 40, 30, 30, 30 };
+static const int NCOL = 10;                                                   // N Name Mute Solo Ch Patch FX A/B Vol Pan
+static int COLW[NCOL] = { 24, 92, 40, 40, 26, 96, 40, 34, 52, 56 };           // column widths (drag the header dividers to change)
+static const int COLMIN[NCOL] = { 18, 40, 34, 34, 22, 40, 30, 28, 30, 30 };
 static int COLX[NCOL + 1] = {};
 static int LPW = 0;                                                           // width of the track list = sum of the columns
 static void RecalcColumns() {
@@ -387,8 +413,8 @@ static bool B64Dec(const std::string& s, std::vector<uint8_t>& out) {
     return true;
 }
 
-static bool IsAlnumAscii(wchar_t c) { return (c >= L'0' && c <= L'9') || (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z'); }
-static std::string SanitizeAlnum(const std::string& in) {          // marker text: letters and digits only
+static bool IsAlnumAscii(wchar_t c) { return (c >= L'0' && c <= L'9') || (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') || c == L' '; }
+static std::string SanitizeAlnum(const std::string& in) {          // marker text: letters, digits, and spaces
     std::string o;
     for (char c : in) if (IsAlnumAscii((wchar_t)(unsigned char)c) && o.size() < 32) o += c;
     return o;
@@ -399,28 +425,10 @@ static const int MAX_RECENT = 10;
 static HMENU s_recentMenu = NULL;
 
 static void LoadRecent() {
-    g.recent.clear();
-    HKEY k = NULL;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Rubato", 0, KEY_READ, &k) != ERROR_SUCCESS) return;
-    for (int i = 0; i < MAX_RECENT; i++) {
-        wchar_t name[16], buf[MAX_PATH * 2]; DWORD sz = sizeof buf, type = 0;
-        swprintf(name, 16, L"Recent%d", i);
-        if (RegQueryValueExW(k, name, NULL, &type, (LPBYTE)buf, &sz) == ERROR_SUCCESS && type == REG_SZ && buf[0]) {
-            buf[MAX_PATH * 2 - 1] = 0; g.recent.push_back(buf);
-        }
-    }
-    RegCloseKey(k);
+    RubatoSettings::LoadRecent(g.recent, RubatoSettings::ResolveIniPath(), MAX_RECENT);
 }
 static void SaveRecent() {
-    HKEY k = NULL;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Rubato", 0, NULL, 0, KEY_WRITE, NULL, &k, NULL) != ERROR_SUCCESS) return;
-    for (int i = 0; i < MAX_RECENT; i++) {
-        wchar_t name[16]; swprintf(name, 16, L"Recent%d", i);
-        if (i < (int)g.recent.size())
-            RegSetValueExW(k, name, 0, REG_SZ, (const BYTE*)g.recent[(size_t)i].c_str(), (DWORD)((g.recent[(size_t)i].size() + 1) * sizeof(wchar_t)));
-        else RegDeleteValueW(k, name);
-    }
-    RegCloseKey(k);
+    RubatoSettings::SaveRecent(g.recent, RubatoSettings::ResolveIniPath(), MAX_RECENT);
 }
 static std::wstring FullPath(const std::wstring& p) {
     wchar_t b[MAX_PATH * 2]; DWORD n = GetFullPathNameW(p.c_str(), MAX_PATH * 2, b, NULL);
@@ -455,7 +463,7 @@ static void RemoveRecent(const std::wstring& path) {
     SaveRecent(); RebuildRecentMenu();
 }
 
-// ---- small modal prompt for the text of a marker: the box accepts letters and digits only (typing and pasting)
+// ---- small modal prompt for the text of a marker: the box accepts letters, digits, and spaces (typing and pasting)
 static const wchar_t* PROMPT_CLASS = L"RubatoPrompt";
 struct PromptState { std::wstring title, label, text; bool ok = false; HWND edit = NULL; };
 static PromptState* s_prompt = NULL;
@@ -498,6 +506,8 @@ static LRESULT CALLBACK PromptProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (LOWORD(wp) == IDOK) {
             wchar_t b[64] = L""; GetWindowTextW(s_prompt->edit, b, 64);
             std::wstring t; for (const wchar_t* c = b; *c; c++) if (IsAlnumAscii(*c)) t += *c;
+            while (!t.empty() && t.front() == L' ') t.erase(t.begin());
+            while (!t.empty() && t.back() == L' ') t.pop_back();
             if (t.empty()) { MessageBeep(MB_ICONEXCLAMATION); SetFocus(s_prompt->edit); return 0; }
             s_prompt->text = t; s_prompt->ok = true; DestroyWindow(hwnd);
         } else if (LOWORD(wp) == IDCANCEL) DestroyWindow(hwnd);
@@ -651,6 +661,8 @@ static void BuildFactoryPresets(std::vector<PresetEntry>& out) {
     auto DG = [](double pat, double mode, double sw, double sn, double hh, double acc, double gf, double hu, double percOnly = 1) { return MkItem(L"drumgroove", { pat, mode, sw, sn, hh, acc, gf, hu, 0, percOnly }); };
     auto LP = [](double a, double b, double c, double d, double e, double f) { return MkItem(L"legatopedal", { a, b, c, d, e, f }); };
     auto SH = [](double a, double b, double c, double d, double e) { return MkItem(L"shruti", { a, b, c, d, e }); };
+    //   CR = CC Remapper {src CC, dest CC (128 = aftertouch), in min, in max, out min, out max, curve, invert, keep source, skip drums}
+    auto CR = [](double a, double b, double c, double d, double e, double f, double g_, double h, double i, double j) { return MkItem(L"ccremap", { a, b, c, d, e, f, g_, h, i, j }); };
 
     // Presets learned from human playing (with their gesture libraries): stored as complete .rps text.
     auto learned = [&](const wchar_t* cat, const wchar_t* name, const char* const* parts) {
@@ -659,133 +671,7 @@ static void BuildFactoryPresets(std::vector<PresetEntry>& out) {
         if (ParsePreset(txt, ignored, c)) add(cat, name, c);
     };
 
-    // All presets are ordered alphabetically within each category (and sorted again in ScanPresets).
-    const wchar_t* W = L"Wind - flutes and pipes";
-    add(W, L"Bansuri (Indian bamboo flute)",       Chain{ AP(20,40,4,50,3), HU(3,4,2), PM(3,10,75,2,60,90,45,550), BR(90,45,85,35,85,65,16,3,85), OP(32,2,2,2,2,15) });
-    add(W, L"Flute - concert rubato & ornaments",  Chain{ AP(16,36,4,45,3), OR(1,1,-2,40,380,72,50), HU(3,4,2), MR(4,3,85,0,5,6,14,0), PM(3,8,45,2,0,0,35,480), BR(80,40,75,18,80,60,16,1), RU(103,100,92,40,3,45), OP(32,2,2,2,2,15) });
-    add(W, L"Flute - legato breathy",              Chain{ AP(12,20,4,40,3), HU(2,3,1), PM(3,6,55,2,0,0,25,450), BR(88,30,85,15,76,65,18,1), OP(32,2,2,2,2,15) });
-    add(W, L"Flute - lyrical, song-length lines",  Chain{ AP(24,44,4,40,3), HU(3,4,2), PM(3,7,45,2,0,0,35,500), BR(82,38,75,15,85,60,16,1), OP(32,2,2,2,2,15) });
-    add(W, L"Flute - soft studio",                 Chain{ AP(24,48,4,40,3), HU(2,2,1), PM(2,5,30,2,0,0,22,500), BR(60,30,55,10,70,50,12,1), OP(32,2,2,2,2,15) });
-    add(W, L"Ocarina",                             Chain{ AP(16,32,4,40,3), HU(3,3,2), PM(3,6,35,1,0,0,15,500), BR(60,35,50,10,60,55,10,1), OP(32,2,2,2,2,15) });
-    add(W, L"Pan flute (breathy)",                 Chain{ AP(16,32,4,40,3), HU(3,4,2), PM(3,5,40,2,0,25,25,450), BR(85,40,80,55,70,60,16,1), OP(32,2,2,2,2,15) });
-    add(W, L"Piccolo",                             Chain{ AP(16,28,4,40,3), HU(2,4,1), PM(2,4,25,2,0,0,20,400), BR(70,30,65,15,55,55,16,1), OP(32,2,2,2,2,15) });
-    add(W, L"Recorder / whistle",                  Chain{ AP(16,32,4,40,3), HU(3,4,2), PM(2,2,20,2,0,0,10,500), BR(65,30,55,35,60,55,14,1), OP(32,2,2,2,2,15) });
-
-    const wchar_t* R = L"Reed - sax, clarinet, oboe, accordion family";
-    add(R, L"Accordion - lyrical solo",            Chain{ AP(16,32,4,40,3), VE(92,-2), HU(3,7,3), PM(2,4,65,1,6,5,15,475), BR(85,65,45,0,0,40,6,1), OP(32,2,2,2,2,15) });
-    add(R, L"Accordion - rhythm fill",             Chain{ HU(3,10,6), ST(10,3,25,3,0), PM(2,3,0,0,0,0,0,550), OP(32,2,2,2,2,15) });
-    add(R, L"Accordion / harmonium (bellows)",     Chain{ AP(16,32,4,40,3), HU(4,5,2), ST(3,3,25,8,2), PM(2,0,0,0,0,0,0,600), BR(60,60,25,0,35,55,14,1), OP(32,2,2,2,2,15) });
-    add(R, L"Alto sax - ballad rubato & runs",     Chain{ AP(16,36,4,50,3), OR(1,1,-2,42,400,74,50), HU(4,5,2), MR(3,4,90,0,6,7,16,0), PM(3,14,50,2,12,60,48,550), BR(82,45,75,25,85,65,18,1), RU(103,99,90,40,3,45), OP(32,2,2,2,2,15) });
-    add(R, L"Alto sax - expressive",               Chain{ AP(16,32,4,50,3), HU(4,5,2), PM(3,14,40,2,10,55,48,600), BR(82,45,80,25,85,65,20,1), OP(32,2,2,2,2,15) });
-    add(R, L"Baritone sax - growly",               Chain{ AP(16,32,4,50,3), HU(5,6,3), PM(3,10,30,2,0,70,40,650), BR(80,45,80,35,90,65,22,1), OP(32,2,2,2,2,15) });
-    add(R, L"Clarinet - smooth",                   Chain{ AP(20,40,4,40,3), HU(3,5,2), PM(2,3,15,1,0,0,10,600), BR(85,55,45,15,60,55,18,1), OP(32,2,2,2,2,15) });
-    add(R, L"English horn / bassoon",              Chain{ AP(20,40,4,40,3), HU(3,4,2), PM(3,9,20,2,0,0,30,550), BR(70,40,55,18,70,55,16,1), OP(32,2,2,2,2,15) });
-    add(R, L"Harmonica",                           Chain{ AP(12,24,4,40,3), HU(4,6,3), PM(3,8,45,2,0,25,25,400), BR(70,35,65,35,45,55,18,1), OP(32,2,2,2,2,15) });
-    add(R, L"Oboe",                                Chain{ AP(20,40,4,40,3), HU(3,4,2), PM(3,10,20,2,0,0,32,500), BR(70,40,45,18,60,55,16,1), OP(32,2,2,2,2,15) });
-    add(R, L"Sax - chords and fills",              Chain{ AP(16,32,4,50,3), VE(100,3), HU(2,14,4), PM(2,0,50,1,4,0,42,475), BR(90,65,25,0,60,45,4,1), OP(32,2,2,2,2,15) });
-    add(R, L"Sax - crying: scoops and falls",      Chain{ AP(16,32,4,50,3), VE(100,-3), HU(2,12,0), PM(2,12,115,1,22,75,50,350), BR(92,65,40,0,95,70,4,1), OP(32,2,2,2,2,15) });
-    add(R, L"Sax - legato, soft attack",           Chain{ AP(16,32,4,50,3), VE(98,0), HU(2,10,6), PM(2,4,60,1,0,0,85,650), BR(92,65,40,0,0,55,0,1), OP(32,2,2,2,2,15) });
-    add(R, L"Shehnai (Indian reed)",               Chain{ AP(16,32,4,50,3), HU(4,5,2), PM(3,12,80,2,55,80,55,500), BR(88,55,70,25,65,55,14,3,85), OP(32,2,2,2,2,15) });
-    add(R, L"Soprano sax",                         Chain{ AP(16,32,4,50,3), HU(4,5,2), PM(3,16,38,2,0,48,55,550), BR(80,40,75,20,80,60,20,1), OP(32,2,2,2,2,15) });
-    add(R, L"Tenor sax - warm",                    Chain{ AP(16,32,4,50,3), HU(5,5,3), PM(3,15,35,2,0,65,50,650), BR(80,45,75,28,90,65,20,1), OP(32,2,2,2,2,15) });
-
-    const wchar_t* B = L"Brass";
-    add(B, L"Brass section",                       Chain{ AP(16,32,4,40,3), HU(7,6,3), PM(2,4,22,1,0,38,0,700), BR(70,40,55,5,60,55,20,1), OP(32,2,2,2,2,15) });
-    add(B, L"French horn - warm",                  Chain{ AP(20,40,4,40,3), HU(5,5,3), PM(2,3,15,1,0,0,10,700), BR(70,50,40,8,95,55,18,1), OP(32,2,2,2,2,15) });
-    add(B, L"Trombone - slides",                   Chain{ AP(16,28,4,50,3), HU(5,6,3), PM(3,5,25,2,35,50,20,700), BR(75,40,65,10,85,60,20,1), OP(32,2,2,2,2,15) });
-    add(B, L"Trumpet - bright",                    Chain{ AP(16,28,4,50,3), HU(4,6,2), PM(3,6,28,2,0,55,25,700), BR(78,40,55,10,80,60,22,1), OP(32,2,2,2,2,15) });
-
-    const wchar_t* S = L"Strings - bowed";
-    add(S, L"Cello - deep",                        Chain{ AP(16,32,4,50,3), HU(5,5,3), PM(3,14,12,1,16,0,48,450), BR(58,40,55,0,35,35,16,1), OP(32,2,2,2,2,15) });
-    add(S, L"Cello - romantic rubato",             Chain{ AP(20,44,4,45,3), OR(1,1,-2,55,500,70,45), HU(5,5,3), MR(3,4,100,0,5,6,14,0), PM(3,14,18,1,18,0,48,440), BR(65,50,55,0,40,40,16,1), RU(102,99,89,45,3,50), OP(32,2,2,2,2,15) });
-    add(S, L"Contrabass",                          Chain{ AP(16,32,4,50,3), HU(7,5,3), PM(2,5,10,0,10,0,18,600), BR(50,30,45,0,40,30,14,1), OP(32,2,2,2,2,15) });
-    add(S, L"Pizzicato strings",                   Chain{ HU(6,10,5) });
-    add(S, L"String ensemble - slow swells",       Chain{ AP(32,64,4,40,3), HU(12,5,3), PM(2,7,0,0,0,0,25,500), BR(52,50,60,0,0,0,14,1), OP(32,2,2,2,2,15) });
-    add(S, L"Strings - chords and fills",          Chain{ AP(32,64,4,40,3), VE(100,2), HU(2,18,2), PM(2,4,5,1,0,0,20,475), BR(88,65,40,0,8,35,6,1), OP(32,2,2,2,2,15) });
-    add(S, L"Strings - soft, gentle vibrato",      Chain{ AP(32,64,4,40,3), VE(100,3), HU(2,2,0), PM(2,14,25,0,2,0,85,350), BR(88,65,20,0,80,30,4,1), OP(32,2,2,2,2,15) });
-    add(S, L"Viola",                               Chain{ AP(16,32,4,50,3), HU(5,5,3), PM(3,14,15,1,14,0,50,400), BR(58,40,55,0,30,35,16,1), OP(32,2,2,2,2,15) });
-    add(S, L"Violin - expressive",                 Chain{ AP(16,32,4,50,3), HU(4,5,3), PM(3,16,15,1,14,0,55,360), BR(58,40,55,0,25,35,16,1), OP(32,2,2,2,2,15) });
-    add(S, L"Violin - solo rubato & baroque mordents", Chain{ AP(16,36,4,50,3), OR(2,3,2,36,360,78,50), HU(4,5,3), MR(4,3,80,0,6,7,15,0), PM(3,16,20,1,14,0,52,360), BR(62,45,55,0,30,40,16,1), RU(103,100,91,40,3,45), OP(32,2,2,2,2,15) });
-
-    const wchar_t* P = L"Plucked - guitar, harp, bass";
-    add(P, L"Bass guitar",                         Chain{ HU(4,5,3), PM(2,0,20,3,15,0,0,600), OP(32,2,2,2,2,15) });
-    add(P, L"Guitar - lyric rhythm fill, spread chords", Chain{ ST(26,3,40,14,3,4,420,76,88), HU(3,5,2) });
-    add(P, L"Guitar - lyrical accompaniment",      Chain{ ST(22,3,40,15,3,3,420,82,95), HU(4,5,2), PM(2,0,20,3,10,0,0,600), OP(32,2,2,2,2,15) });
-    add(P, L"Guitar - pop / rock accompaniment",   Chain{ ST(15,3,35,14,2,1,420,78,82), HU(3,5,2), PM(1,0,16,3,0,0,0,600), OP(32,2,2,2,2,15) });
-    add(P, L"Guitar - rhythm strumming",           Chain{ ST(14,3,35,12,2,2,420,74,80), HU(2,6,2) });
-    add(P, L"Guitar - strumming",                  Chain{ ST(18,3,40,16,3,1,420,78,88), HU(4,6,2) });
-    add(P, L"Guitar - tight strumming",            Chain{ ST(10,3,35,12,2,6,420,70,62), HU(2,5,2) });
-    add(P, L"Guitar solo - frets gliding",         Chain{ AP(12,20,4,40,3), VE(85,0), HU(4,24,0), PM(2,0,0,0,15,0,55,600), OP(32,2,2,2,2,15) });
-    add(P, L"Guitar solo - lyrical, bends and slides", Chain{ AP(12,20,4,40,3), VE(95,0), HU(4,4,2), PM(2,10,50,1,24,35,85,500), OP(32,2,2,2,2,15) });
-    add(P, L"Guitar solo - slow attack, swells",   Chain{ AP(12,20,4,40,3), VE(95,0), HU(4,3,4), PM(2,4,35,2,10,5,80,350), BR(90,65,80,0,60,70,0,1), OP(32,2,2,2,2,15) });
-    add(P, L"Guitar solo - vibrato and bending",   Chain{ AP(12,20,4,40,3), VE(100,-6), HU(4,16,1), PM(3,18,40,1,28,55,80,400), OP(32,2,2,2,2,15) });
-    add(P, L"Harp",                                Chain{ ST(22,1,40,14,3,0,420,85,95), HU(4,5,2) });
-    add(P, L"Harp - flowing w/ auto sustain pedal", Chain{ ST(22,1,40,14,3,0,420,85,95), HU(4,5,2), LP(0,120,1,40,320,1) });
-    add(P, L"Nylon / acoustic guitar",             Chain{ ST(18,3,35,14,3,0,420,80,90), HU(4,5,2), PM(2,0,22,3,12,0,45,500), OP(32,2,2,2,2,15) });
-
-    const wchar_t* MA = L"Mallets - vibraphone, marimba";
-    add(MA, L"Marimba - warm wooden mallets",      Chain{ HU(5,12,4), ST(4,3,25,6,2) });
-    add(MA, L"Vibraphone - natural dynamics",      Chain{ VE(90,-2), HU(2,20,8) });
-
-    const wchar_t* K = L"Keys and voice";
-    add(K, L"Choir / voice oohs",                  Chain{ AP(24,48,4,40,3), HU(10,5,3), PM(2,10,25,1,0,0,40,450), BR(65,50,60,10,85,55,14,1), OP(32,2,2,2,2,15) });
-    add(K, L"Organ",                               Chain{ HU(3,0,2) });
-    add(K, L"Piano - expressive w/ auto pedal",    Chain{ HU(7,8,3), ST(5,3,25,10,2), LP(0,120,1,35,300,1) });
-    add(K, L"Piano - gentle human feel",           Chain{ HU(8,7,3), ST(4,3,25,8,2) });
-    add(K, L"Vocal - Indian gamaka style",         Chain{ AP(20,40,4,40,3), HU(5,5,2), PM(3,12,55,2,55,40,55,450), BR(82,50,75,20,85,60,16,1,80), OP(32,2,2,2,2,15) });
-
-    // ---- Ethnic: tuned directly against real human Indian classical MIDI recordings (bansuri, nadaswaram, sarod, shehnai,
-    // sitar, veena, sarangi). Uses low drift (2-3c) so sustained notes stay purely in tune, gap-gated bidirectional meend
-    // (with split pre-exit + entry glides on winds/bowed strings, and pure entry glides on plucked strings), scale-aware
-    // kan-swar/mordents, and anti-pumping wind-controller CC11 curves.
-    const wchar_t* X = L"Ethnic";
-    add(X, L"Bansuri - Alap & kan-swar",           Chain{ AP(20,64,4,50,3), OR(1,1,-2,45,400,75,55), HU(3,2,2), MR(3,4,90,0,4,5,12,0), PM(3,10,80,2,65,110,70,650), BR(92,55,85,42,70,65,10,3,95), OP(32,2,2,2,2,15) });
-    add(X, L"Bansuri - expressive",                Chain{ AP(20,64,4,50,3), HU(3,0,2), PM(3,10,80,2,65,120,75,700), BR(92,50,85,45,0,65,0,3,100), OP(32,2,2,2,2,15) });
-    add(X, L"Mandolin - picked",                   Chain{ HU(4,14,2), PM(2,0,12,3,0,0,0,600), OP(32,2,2,2,2,15) });
-    add(X, L"Nadaswaram - bright temple reed",     Chain{ AP(20,56,4,50,3), HU(3,10,2), PM(3,8,80,2,60,100,75,600), BR(90,65,35,30,0,80,10,3,95), OP(32,2,2,2,2,15) });
-    add(X, L"Nadaswaram - temple concert (ornate)", Chain{ AP(16,48,4,50,3), OR(2,3,2,36,340,82,60), HU(3,5,2), MR(3,4,80,0,6,7,18,0), PM(3,8,80,2,60,95,75,520), BR(90,60,35,28,60,75,12,3,90), OP(32,2,2,2,2,15) });
-    add(X, L"Sarangi - bowed gamaka",              Chain{ AP(20,64,4,50,3), HU(3,4,2), PM(3,10,50,2,70,40,85,550), BR(95,65,85,20,50,80,0,1,75), OP(32,2,2,2,2,15) });
-    add(X, L"Sarangi - vocal bowing & meend",      Chain{ AP(20,56,4,50,3), OR(1,1,-1,50,420,72,60), HU(3,4,2), MR(3,3,95,0,4,5,14,0), PM(3,10,45,2,70,35,80,500), BR(95,65,85,15,45,70,8,1,75), OP(32,2,2,2,2,15) });
-    add(X, L"Sarod - fretless slides",             Chain{ AP(16,48,4,50,3), HU(4,8,2), PM(2,10,55,2,68,0,0,500), OP(32,2,2,2,2,15) });
-    add(X, L"Shehnai - festive taans & gamaka",    Chain{ AP(16,48,4,50,3), OR(2,3,2,35,320,80,65), HU(4,5,2), MR(3,3,75,0,6,7,16,0), PM(3,12,85,2,60,85,75,550), BR(92,65,75,25,60,55,10,3,85), OP(32,2,2,2,2,15) });
-    add(X, L"Shehnai - reed with gamaka",          Chain{ AP(20,56,4,50,3), HU(4,12,2), PM(3,12,90,2,60,90,80,600), BR(92,70,75,30,0,50,8,3,95), OP(32,2,2,2,2,15) });
-    add(X, L"Sitar - Jhala & taan runs",           Chain{ AP(16,40,4,45,3), OR(1,2,-2,36,300,78,50), HU(4,8,2), MR(4,4,70,0,8,8,20,0), PM(2,12,60,2,72,0,40,500), OP(40,2,2,2,2,15) });
-    add(X, L"Sitar - meend and ringing strings",   Chain{ AP(16,48,4,50,3), HU(4,10,2), PM(2,12,65,2,72,0,45,500), OP(32,2,2,2,2,15) });
-    add(X, L"Veena - gamaka and sustain",          Chain{ AP(16,48,4,50,3), OR(1,3,-2,35,260,78,52), HU(4,10,2), PM(2,12,60,2,72,0,65,420), OP(32,2,2,2,2,15) });
-
-    learned(X, L"Bansuri - learned from human playing", FG_BANSURI);
-    learned(X, L"Nadaswaram - learned from human playing", FG_NADASWARAM);
-    learned(X, L"Sitar - learned from human playing", FG_SITAR);
-    learned(X, L"Veena - learned from human playing", FG_VEENA);
-
-    const wchar_t* T = L"Tuning";       // choosing one ADDS the tuner to the chain
-    add(T, L"Shruti - Arabic Maqam micro-tuning", Chain{ SH(-1,3,100,40,1) });
-    add(T, L"Shruti - Carnatic 22-shruti tuning", Chain{ SH(-1,2,100,40,1) });
-    add(T, L"Shruti - Hindustani 22-shruti tuning", Chain{ SH(-1,1,100,40,1) });
-    add(T, L"Micro-tuning - Blues / Blue Notes", Chain{ SH(-1,4,100,40,1) });
-    add(T, L"Micro-tuning - Just Intonation", Chain{ SH(-1,0,100,40,1) });
-
-    const wchar_t* D = L"Drums & Percussion";
-    add(D, L"Ballad - soft brushes & pocket",      Chain{ DG(5, 1,  0, 10, -2, 10, 25, 5) });
-    add(D, L"Blues - slow 6/8 & 12/8 shuffle",     Chain{ DG(4, 1, 42, 10, -2, 14, 35, 5) });
-    add(D, L"Ethnic - Dadra (6-beat taal)",        Chain{ DG(6, 1,  0,  4, -2, 16, 40, 4) });
-    add(D, L"Ethnic - Ektaal (12-beat taal)",      Chain{ DG(10,1,  0,  4, -2, 17, 45, 4) });
-    add(D, L"Ethnic - Jhaptal (10-beat taal)",     Chain{ DG(9, 1,  0,  4, -2, 17, 40, 4) });
-    add(D, L"Ethnic - Keherwa (8-beat taal)",      Chain{ DG(8, 1,  0,  4, -2, 16, 45, 4) });
-    add(D, L"Ethnic - Rupak (7-beat taal)",        Chain{ DG(7, 1,  0,  3, -2, 17, 40, 4) });
-    add(D, L"Ethnic - Teentaal (16-beat taal)",    Chain{ DG(11,1,  0,  4, -2, 18, 45, 4) });
-    add(D, L"Jazz - swung ride & ghost snare",     Chain{ DG(3, 1, 40,  6, -3, 14, 45, 5) });
-    add(D, L"Pop - tight studio pocket",           Chain{ DG(1, 1,  0,  5, -2, 11, 35, 3) });
-    add(D, L"Rock - driving backbeat & pocket",    Chain{ DG(2, 1,  0,  9, -4, 15, 45, 4) });
-
-    const wchar_t* G = L"General";
-    add(G, L"Any instrument - gentle human feel",  Chain{ HU(8,6,3) });
-    add(G, L"Any instrument - loose, laid-back",   Chain{ HU(14,8,5) });
-    add(G, L"Auto sustain pedal (CC64 on chords)", Chain{ LP(0,120,1,35,280,1) });
-    add(G, L"Legato overlap - solo winds & strings (25 ms)", Chain{ LP(25,120,0,35,250,1) });
-    add(G, L"Legato overlap - tight synth / DNC (15 ms)",    Chain{ LP(15,90,0,35,250,1) });
-    add(G, L"Swing the eighth notes",              Chain{ QU(8,100,0,33,0,0) });
-    add(G, L"Tidy up: quantize to 1/16 (60%)",     Chain{ QU(16,60,0,0,0,0) });
+#include "presets_factory.h"
 }
 
 static void ScanPresets() {
@@ -858,6 +744,7 @@ static bool ChainHasActive(const Chain& c) { for (const ChainItem& it : c) if (i
 
 static bool ChainActive(int i) {
     if (g.bypassAll || i < 0 || i >= (int)g.chains.size()) return false;
+    if (i < (int)g.trkBypass.size() && g.trkBypass[(size_t)i]) return false;
     if (ChainHasActive(g.chains[(size_t)i])) return true;
     if (i < (int)g.zones.size()) for (const Zone& z : g.zones[(size_t)i]) if (ChainHasActive(z.chain)) return true;
     return false;
@@ -869,12 +756,27 @@ static size_t TrackFxTotal(int i) {
     return n;
 }
 
+static bool TrackHasOverrides(int i) {
+    return i >= 0 && i < (int)g.overrides.size() && g.overrides[(size_t)i].HasAny();
+}
+
+static bool TrackBypassed(int i) {
+    return g.bypassAll || (i >= 0 && i < (int)g.trkBypass.size() && g.trkBypass[(size_t)i] != 0);
+}
+
 static void RecomputeTrack(int i) {
     g.preview.tracks[(size_t)i] = g.base.tracks[(size_t)i];
+    if (TrackBypassed(i)) return;
+    const mc::TrackOverrides emptyOv;
+    const mc::TrackOverrides& ov = (i >= 0 && i < (int)g.overrides.size()) ? g.overrides[(size_t)i] : emptyOv;
     if (ChainActive(i)) {
         const double inten = (i >= 0 && i < (int)g.trkIntensity.size()) ? g.trkIntensity[(size_t)i] : 100.0;
-        mc::ApplyChain(g.preview.tracks[(size_t)i], g.base, g.chains[(size_t)i], inten);
+        mc::ApplyChainWithIntensityCurve(g.preview.tracks[(size_t)i], g.base, g.chains[(size_t)i], inten, ov);
         if (i < (int)g.zones.size()) mc::ApplyZones(g.preview.tracks[(size_t)i], g.base, g.zones[(size_t)i], inten);
+    }
+    if (ov.HasAny()) {
+        int ch = (i >= 0 && i < (int)TV.size()) ? TV[(size_t)i].ch : 0;
+        mc::ApplyCurveOverrides(g.preview.tracks[(size_t)i], g.base, ch, ov);
     }
 }
 
@@ -931,7 +833,7 @@ static void UpdateGhost() {
     for (int k = 0; k < LANE_COUNT; k++) V.ghost[k].clear();
     int s = V.sel;
     if (s < 0 || s >= (int)TV.size()) return;
-    if (ChainActive(s)) {
+    if (ChainActive(s) || TrackHasOverrides(s)) {
         V.ghostTrack = s;
         BuildCurves(g.base.tracks[(size_t)s], TV[(size_t)s].ch, V.ghost);
         std::vector<mc::Event> o;
@@ -1016,6 +918,7 @@ static void UpdateArrangeScroll() {
     si.nMin = 0; si.nMax = (int)(V.lenTicks + V.ppq * 8); si.nPage = (UINT)visT; si.nPos = (int)V.scrollTick;
     SetScrollInfo(g.hArr, SB_HORZ, &si, TRUE);
     busy = false;
+    RubatoInspector::Invalidate();
 }
 
 static void EnsureVisible(uint32_t tick) {
@@ -1187,13 +1090,25 @@ static void DrawLeftRow(HDC dc, int r, int y) {
     if (nfx) swprintf(b, 40, L"FX%d", nfx); else wcscpy(b, L"FX");
     TxtIn(dc, f, b, active ? RGB(255, 255, 255) : RGB(20, 20, 30), DT_CENTER);
 
+    // Per-track A/B bypass button (A = original raw track, B = processed with FX)
+    {
+        RECT ab = { COLX[7] + 2, by, COLX[8] - 2, by + 20 };
+        const bool hasFx = nfx > 0;
+        const bool isA = (r < (int)g.trkBypass.size() && g.trkBypass[(size_t)r]);
+        COLORREF bg = !hasFx ? RGB(214, 214, 220) : (isA ? RGB(230, 140, 50) : RGB(62, 155, 92));
+        COLORREF fg = !hasFx ? RGB(115, 115, 125) : RGB(255, 255, 255);
+        Fill(dc, ab.left, ab.top, ab.right, ab.bottom, bg);
+        Frame(dc, ab.left, ab.top, ab.right, ab.bottom, RGB(110, 110, 120));
+        TxtIn(dc, ab, !hasFx ? L"--" : (isA ? L"A" : L"B"), fg, DT_CENTER);
+    }
+
     // Vol and Pan: small sliders (drag with the mouse, double-click = reset)
     if (!d.notes.empty()) {
         const bool ovV = g.trkVol[(size_t)r] >= 0, ovP = g.trkPan[(size_t)r] >= 0;
         const int vv = ovV ? g.trkVol[(size_t)r] : (d.vol >= 0 ? d.vol : 100);
         const int pp = ovP ? g.trkPan[(size_t)r] : (d.pan >= 0 ? d.pan : 64);
         for (int k = 0; k < 2; k++) {
-            const int col = 7 + k;
+            const int col = 8 + k;
             RECT cell = { COLX[col] + 3, by + 2, COLX[col + 1] - 3, by + 18 };
             const int w = cell.right - cell.left;
             Fill(dc, cell.left, cell.top, cell.right, cell.bottom, RGB(204, 204, 212));
@@ -1445,7 +1360,7 @@ static void DrawMarkerRow(HDC dc, int W) {
 static void DrawHeader(HDC dc) {
     Fill(dc, 0, INFOH, LPW, TOPH, RGB(226, 226, 232));
     Fill(dc, 0, TOPH - 1, LPW, TOPH, RGB(90, 90, 100));
-    static const wchar_t* names[NCOL] = { L"N", L"Name", L"Mute", L"Solo", L"Ch", L"Patch", L"FX", L"Vol", L"Pan" };
+    static const wchar_t* names[NCOL] = { L"N", L"Name", L"Mute", L"Solo", L"Ch", L"Patch", L"FX", L"A/B", L"Vol", L"Pan" };
     SetBkMode(dc, TRANSPARENT);
     for (int c = 0; c < NCOL; c++) {
         RECT rc = { COLX[c], INFOH, COLX[c + 1], TOPH };
@@ -1613,14 +1528,15 @@ static int DividerAt(int x) {                                  // column divider
     return -1;
 }
 static void UpdateTitle();
-static void SetSliderFromX(int r, int col, int x) {            // volume (col 7) and pan (col 8) sliders
+static void ToggleTrackAB(int r);
+static void SetSliderFromX(int r, int col, int x) {            // volume (col 8) and pan (col 9) sliders
     if (r < 0 || r >= (int)TV.size() || TV[(size_t)r].notes.empty()) return;
     const int l = COLX[col] + 3, rr = COLX[col + 1] - 3;
     int v = (int)std::floor((double)(x - l) / (double)std::max(1, rr - l) * 127.0 + 0.5);
     v = std::max(0, std::min(127, v));
-    if (col == 8 && std::abs(v - 64) <= 2) v = 64;             // snap to the centre
+    if (col == 9 && std::abs(v - 64) <= 2) v = 64;             // snap to the centre
     const int ch = TV[(size_t)r].ch;
-    if (col == 7) { g.trkVol[(size_t)r] = v; g.player.SendLive((DWORD)(0xB0 | ch) | (7u << 8) | ((DWORD)v << 16)); }
+    if (col == 8) { g.trkVol[(size_t)r] = v; g.player.SendLive((DWORD)(0xB0 | ch) | (7u << 8) | ((DWORD)v << 16)); }
     else          { g.trkPan[(size_t)r] = v; g.player.SendLive((DWORD)(0xB0 | ch) | (10u << 8) | ((DWORD)v << 16)); }
     if (!g.dirty) { g.dirty = true; UpdateTitle(); }               // the "*" of the title bar appears with the first change
 }
@@ -1709,11 +1625,13 @@ static const wchar_t* ToolbarTip(int id) {
     switch (id) {
     case ID_OPEN:      return L"Open a MIDI file or a Rubato project (Ctrl+O). You can also drag a file onto the window.";
     case ID_SAVE:      return L"Save the project (*.rpj): song, effect chains, mixer and markers (Ctrl+S).";
-    case ID_EXPORT:    return L"Export exactly what you see and hear (effects, mixer, markers) as a format 0 MIDI file (Ctrl+Shift+S).";
-    case ID_UNDO:      return L"Undo the last Apply or the last deleted track (Ctrl+Z).";
+    case ID_EXPORT:    return L"Export exactly what you see and hear (effects, edited curves, mixer, markers) as a format 0 MIDI file without baking (Ctrl+Shift+S).";
+    case ID_EXPORT1:   return L"Export exactly what you see and hear (effects, edited curves, mixer, markers) as a format 1 MIDI file without baking.";
+    case ID_UNDO:      return L"Undo the last Apply, curve edit, or deleted track (Ctrl+Z, up to 100 steps).";
+    case ID_REDO:      return L"Redo the last undone action (Ctrl+Y, up to 100 steps).";
     case ID_CHAIN:     return L"Open the MFX chain (effects) of the selected track (Ctrl+E).";
-    case ID_BYPASS:    return L"Bypass all effects to hear and see the original (A/B comparison).";
-    case ID_COMMITALL: return L"Apply the effects of ALL tracks to the song data. Undo is available.";
+    case ID_BYPASS:    return L"Bypass all effects and curve overrides to hear and see the original (A/B comparison).";
+    case ID_COMMITALL: return L"Apply all active effects and edited curves permanently to the song data (Undo available).";
     case ID_HELP:      return L"Open the quick guide.";
     case IDT_PRESETS:  return L"Load a preset into this track's chain: built-in, your own, or from a file. Also adds ready-made ADSR envelope styles.";
     case IDT_SAVE:     return L"Save this track's chain as a preset file (*.rps).";
@@ -1730,6 +1648,7 @@ static std::wstring ArrangeTipText(HWND hwnd, int x, int y) {
         L"MIDI channel of the track. Click a box to move the track to another channel.",
         L"Instrument (General MIDI patch). Click a box to choose another one.",
         L"FX: opens the MFX chain of the track. Blue = effects are active.",
+        L"A/B: audit this track's effects (B = processed, A = original raw track).",
         L"Volume of the track (controller 7).", L"Pan of the track (controller 10)." };
     if (y < 0) return L"";
     if (y < INFOH)
@@ -1742,7 +1661,7 @@ static std::wstring ArrangeTipText(HWND hwnd, int x, int y) {
             return head[col];
         }
         if (HandleAt(x, y)) return L"Handle of the selection: drag it to move this end of the selection. The timeline scrolls when you reach the edge.";
-        return L"Ruler. Click = set the start marker. Drag = select a part of the song to play, loop or process. Double-click = clear the selection.";
+        return L"Ruler. Click = seek and play from that bar. Drag = select a part of the song to play, loop or process. Double-click = clear the selection.";
     }
     if (y < TRKTOP) {
         if (x < LPW) return L"Marker Track: text markers (letters and digits only) that are written into the exported MIDI file.";
@@ -1761,6 +1680,7 @@ static std::wstring ArrangeTipText(HWND hwnd, int x, int y) {
             L"MIDI channel of the track. Click to move all its events to another channel.",
             L"Instrument of the track. Click to choose a General MIDI patch (orange = changed from the file, \"As in the file\" undoes it).",
             L"Open the MFX chain of this track (blue = effects active, the number is how many).",
+            L"Per-track A/B bypass: click to toggle between B (processed with FX, green) and A (original raw track, orange).",
             L"Volume of the track: drag the slider, double-click = as in the file (orange = changed).",
             L"Pan of the track: drag the slider, double-click = as in the file (C = centre)." };
         return row[col];
@@ -1812,7 +1732,7 @@ static LRESULT CALLBACK ArrangeProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_HSCROLL: {
         int pos = ScrollCalc(hwnd, SB_HORZ, wp, V.ppq);
         V.scrollTick = (uint32_t)std::max(0, pos);
-        UpdateArrangeScroll(); InvalidateRect(hwnd, NULL, FALSE); return 0;
+        UpdateArrangeScroll(); InvalidateRect(hwnd, NULL, FALSE); RubatoInspector::Invalidate(); return 0;
     }
     case WM_VSCROLL: {
         int pos = ScrollCalc(hwnd, SB_VERT, wp, V.rowH / 2);
@@ -1929,15 +1849,15 @@ static LRESULT CALLBACK ArrangeProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (x < LPW) {
             int col = 0; while (col < NCOL - 1 && x >= COLX[col + 1]) col++;
             SelectTrack(r);
-            if (col == 7 || col == 8) {                              // volume / pan slider
+            if (col == 8 || col == 9) {                              // volume / pan slider
                 if (msg == WM_LBUTTONDBLCLK) {                       // double-click: back to "as in the file" (volume AND pan: no override)
-                    int& slot = (col == 7) ? g.trkVol[(size_t)r] : g.trkPan[(size_t)r];
+                    int& slot = (col == 8) ? g.trkVol[(size_t)r] : g.trkPan[(size_t)r];
                     const bool wasOverride = slot >= 0;
                     slot = -1;
                     const TrackVD& d = TV[(size_t)r];
                     if (!d.notes.empty()) {                          // audible at once: send the value the file has (or the GM default)
-                        const int fileVal = (col == 7) ? (d.vol >= 0 ? d.vol : 100) : (d.pan >= 0 ? d.pan : 64);
-                        g.player.SendLive((DWORD)(0xB0 | d.ch) | ((col == 7 ? 7u : 10u) << 8) | ((DWORD)fileVal << 16));
+                        const int fileVal = (col == 8) ? (d.vol >= 0 ? d.vol : 100) : (d.pan >= 0 ? d.pan : 64);
+                        g.player.SendLive((DWORD)(0xB0 | d.ch) | ((col == 8 ? 7u : 10u) << 8) | ((DWORD)fileVal << 16));
                     }
                     if (wasOverride && !g.dirty) { g.dirty = true; UpdateTitle(); }
                     InvalidateRect(hwnd, NULL, FALSE);
@@ -1948,6 +1868,7 @@ static LRESULT CALLBACK ArrangeProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else if (col == 4) ChooseChannel(r);
             else if (col == 5) ChoosePatch(r);
             else if (col == 6) OpenChainDialog();
+            else if (col == 7) ToggleTrackAB(r);
             else if (msg == WM_LBUTTONDBLCLK && col == 1) OpenChainDialog();
         } else {
             SelectTrack(r);
@@ -1977,11 +1898,12 @@ static LRESULT CALLBACK ArrangeProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (V.dragSel) {
             V.dragSel = false;
             const uint32_t beat = (uint32_t)std::max(1, V.ppq * 4 / std::max(1, V.tsDen));
-            const bool plainClick = V.selEnd < V.selStart + beat;
-            if (plainClick) { V.startTick = V.selAnchor; V.selStart = V.selEnd = 0; }
-            else V.startTick = V.selStart;
+            const RulerMouseUpResult res = ComputeRulerMouseUp(V.selAnchor, V.selStart, V.selEnd, beat, V.lenTicks, g.loaded);
+            V.startTick = res.startTick;
+            V.selStart = res.selStart;
+            V.selEnd = res.selEnd;
             PostMessage(GetParent(hwnd), WM_ROLL_CLICKED, 0, 0);
-            if (plainClick && g.loaded && g.player.IsPlaying()) DoPlayAt(V.startTick);      // click on the ruler while playing: play on from there
+            if (res.shouldPlay) DoPlayAt(V.startTick);
         }
         V.dragCol = -1; V.dragSlider = 0; V.dragRow = -1;
         if (GetCapture() == hwnd) ReleaseCapture();
@@ -2047,6 +1969,7 @@ static void RefreshAfterRecompute() {
     V.lenTicks = g.preview.EndTick();
     g.tempo = mc::BuildTempoMap(g.preview);
     UpdateGhost();
+    RubatoInspector::Invalidate();
     UpdateArrangeScroll();
     InvalidateRect(g.hArr, NULL, FALSE);
     UpdateProcessed();
@@ -2059,7 +1982,11 @@ static void RebuildEverything(bool keepSel) {
     g.preview.tracks.assign(n, mc::Track());
     g.chains.resize(n);
     g.zones.resize(n);
-    if (!keepSel || g.muted.size() != n) { g.muted.assign(n, 0); g.solo.assign(n, 0); g.trkVol.assign(n, -1); g.trkPan.assign(n, -1); g.trkProg.assign(n, -1); g.trkIntensity.assign(n, 100.0); }
+    if (!keepSel || g.muted.size() != n) { g.muted.assign(n, 0); g.solo.assign(n, 0); g.trkBypass.assign(n, 0); g.trkVol.assign(n, -1); g.trkPan.assign(n, -1); g.trkProg.assign(n, -1); g.trkIntensity.assign(n, 100.0); g.overrides.assign(n, mc::TrackOverrides()); }
+    else {
+        if (g.trkBypass.size() != n) g.trkBypass.resize(n, 0);
+        if (g.overrides.size() != n) g.overrides.resize(n);
+    }
     TV.assign(n, TrackVD());
     V.ppq = g.base.ppq;
     mc::GetTimeSig(g.base, V.tsNum, V.tsDen);
@@ -2090,6 +2017,7 @@ static void SelectTrack(int i) {
     if (i == V.sel) return;
     V.sel = i;
     UpdateGhost();
+    RubatoInspector::Invalidate();
     SyncDialog();
     InvalidateRect(g.hArr, NULL, FALSE);
 }
@@ -2106,6 +2034,23 @@ static void StopUI() {
     InvalidateRect(g.hArr, NULL, FALSE);
 }
 static void DoStop() { g.player.Stop(); StopUI(); KillTimer(g.hwnd, 2); }
+
+static UINT SelectedMidiOutDev() {
+    if (!g.hDev) return MIDI_MAPPER;
+    int sel = (int)SendMessageW(g.hDev, CB_GETCURSEL, 0, 0);
+    return (UINT)(INT_PTR)SendMessageW(g.hDev, CB_GETITEMDATA, (WPARAM)(sel < 0 ? 0 : sel), 0);
+}
+
+static void DoPanic() {
+    const UINT dev = SelectedMidiOutDev();
+    if (g.player.IsPlaying()) {
+        g.player.Panic(dev);
+        DoStop();
+    }
+    const bool ok = Player::PanicResetDevice(dev);
+    if (ok) SetStatus(L"MIDI Panic: all notes off and controllers reset on all 16 channels.");
+    else    SetStatus(L"MIDI Panic: could not open the selected MIDI output device.");
+}
 
 static void LoadFile(const std::wstring& path) {
     std::vector<uint8_t> bytes;
@@ -2129,6 +2074,7 @@ static void LoadFile(const std::wstring& path) {
     g.chains.assign(g.base.tracks.size(), Chain());
     g.zones.assign(g.base.tracks.size(), std::vector<Zone>());
     g.undo.clear();
+    g.redo.clear();
     V.startTick = 0; V.scrollTick = 0; V.scrollY = 0; V.sel = -1;
     RebuildEverything(false);
 
@@ -2174,21 +2120,52 @@ static void DoOpen(bool projectOnly) {
 
 static void ApplyMixer(mc::Song& out);
 
+// Format 1 export: separate tracks with names, and all conductor data (tempo, time / key signature) in the first track,
+// as the format requires (an effect such as Phrase Tempo / Rubato writes its tempo events into the track it runs on).
+static void PrepareFormat1(mc::Song& s) {
+    for (size_t r = 0; r < s.tracks.size(); r++) {
+        mc::Track& t = s.tracks[r];
+        bool named = false, hasChan = false;
+        for (const mc::Event& e : t.events) {
+            if (e.IsMeta() && e.d1 == 0x03 && !e.data.empty()) named = true;
+            if (e.IsChannel()) hasChan = true;
+        }
+        if (hasChan && !named) {
+            const std::string nm = WToUtf8(TrackName(t, (int)r));
+            mc::Event ev; ev.tick = 0; ev.status = 0xFF; ev.d1 = 0x03; ev.data.assign(nm.begin(), nm.end());
+            t.events.insert(t.events.begin(), ev);
+        }
+    }
+    if (s.tracks.size() > 1) {
+        std::vector<mc::Event> moved;
+        for (size_t r = 1; r < s.tracks.size(); r++) {
+            std::vector<mc::Event> keep;
+            for (const mc::Event& e : s.tracks[r].events) {
+                if (e.IsMeta() && (e.d1 == 0x51 || e.d1 == 0x58 || e.d1 == 0x59)) moved.push_back(e);
+                else keep.push_back(e);
+            }
+            s.tracks[r].events = std::move(keep);
+        }
+        s.tracks[0].events.insert(s.tracks[0].events.end(), moved.begin(), moved.end());
+    }
+    s.format = 1;
+}
+
 // MIDI export: exactly what you see and hear (base + effect chains + mixer), plus the Marker Track, always as a format 0 file.
-static void DoExport() {
+static void DoExport(int fmt) {
     if (!g.loaded) return;
     wchar_t buf[MAX_PATH * 2] = L"";
     const std::wstring& src = !g.projPath.empty() ? g.projPath : g.path;
     if (!src.empty()) {
         size_t dot = src.find_last_of(L'.');
-        std::wstring suggestion = src.substr(0, dot == std::wstring::npos ? src.size() : dot) + L"_fx.mid";
+        std::wstring suggestion = src.substr(0, dot == std::wstring::npos ? src.size() : dot) + (fmt == 1 ? L"_fx_tracks.mid" : L"_fx.mid");
         wcsncpy(buf, suggestion.c_str(), MAX_PATH * 2 - 1); buf[MAX_PATH * 2 - 1] = 0;
     }
     OPENFILENAMEW o; memset(&o, 0, sizeof o);
     o.lStructSize = sizeof o; o.hwndOwner = g.hwnd;
     o.lpstrFilter = L"MIDI files (*.mid)\0*.mid\0All files (*.*)\0*.*\0";
     o.lpstrFile = buf; o.nMaxFile = MAX_PATH * 2; o.lpstrDefExt = L"mid";
-    o.lpstrTitle = L"Export MIDI file (format 0, with markers)";
+    o.lpstrTitle = fmt == 1 ? L"Export MIDI file (format 1, separate tracks, with markers)" : L"Export MIDI file (format 0, with markers)";
     o.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_HIDEREADONLY;
     if (!GetSaveFileNameW(&o)) return;
     mc::Song out = g.preview; mc::AddBendRangeRPN(out); ApplyMixer(out);
@@ -2196,9 +2173,11 @@ static void DoExport() {
         mc::Event e; e.tick = m.tick; e.status = 0xFF; e.d1 = 0x06; e.data.assign(m.text.begin(), m.text.end());
         out.tracks[0].events.push_back(e);
     }
-    std::vector<uint8_t> bytes = mc::WriteSMF0(out);                      // one single track, format 0
+    std::vector<uint8_t> bytes;
+    if (fmt == 1) { PrepareFormat1(out); bytes = mc::WriteSMF(out); } else bytes = mc::WriteSMF0(out);                      // one single track, format 0
     if (!WriteAll(buf, bytes.data(), bytes.size())) { MessageBoxW(g.hwnd, L"Cannot write the file.", APP_TITLE, MB_ICONERROR); return; }
-    SetStatus(L"Exported as format 0 with %d marker(s) (all active effects applied): %ls", (int)g.markers.size(), buf);
+    SetStatus(L"Exported as format %d (%ls) with %d marker(s) (all active effects applied): %ls", fmt == 1 ? 1 : 0,
+              fmt == 1 ? L"separate tracks" : L"one track", (int)g.markers.size(), buf);
 }
 
 // Volume / pan sliders: replace CC7 / CC10 of the track's channel by a single value at tick 0.
@@ -2251,26 +2230,70 @@ static void DoPlayAt(uint32_t startTick) {
     SetTimer(g.hwnd, 1, 40, NULL);
 }
 
-static void PushUndo() {
+static constexpr size_t MAX_UNDO_STEPS = 100;
+
+static Snapshot CaptureSnapshot() {
     Snapshot s; s.base = g.base; s.chains = g.chains; s.zones = g.zones;
-    s.muted = g.muted; s.solo = g.solo; s.trkVol = g.trkVol; s.trkPan = g.trkPan; s.trkProg = g.trkProg; s.trkIntensity = g.trkIntensity;
-    g.undo.push_back(std::move(s));
-    if (g.undo.size() > 10) g.undo.erase(g.undo.begin());
+    s.muted = g.muted; s.solo = g.solo; s.trkBypass = g.trkBypass;
+    s.trkVol = g.trkVol; s.trkPan = g.trkPan; s.trkProg = g.trkProg; s.trkIntensity = g.trkIntensity;
+    s.overrides = g.overrides;
+    return s;
+}
+
+static void ApplySnapshot(Snapshot s) {
+    const bool trackCountChanged = s.base.tracks.size() != g.base.tracks.size();       // e.g. a deleted track comes back
+    g.base = std::move(s.base); g.chains = std::move(s.chains); g.zones = std::move(s.zones);
+    const size_t n = g.base.tracks.size();
+    g.overrides = (s.overrides.size() == n) ? std::move(s.overrides) : std::vector<mc::TrackOverrides>(n);
+    if (trackCountChanged && s.muted.size() == n) {
+        g.muted = s.muted; g.solo = s.solo;
+        g.trkBypass = (s.trkBypass.size() == n) ? s.trkBypass : std::vector<char>(n, 0);
+        g.trkVol = s.trkVol; g.trkPan = s.trkPan; g.trkProg = s.trkProg;
+        g.trkIntensity = (s.trkIntensity.size() == n) ? s.trkIntensity : std::vector<double>(n, 100.0);
+    }
+    g.dirty = true;
+    if (trackCountChanged) V.sel = -1;
+    RebuildEverything(true);
+}
+
+static void PushUndo() {
+    g.undo.push_back(CaptureSnapshot());
+    if (g.undo.size() > MAX_UNDO_STEPS) g.undo.erase(g.undo.begin());
+    g.redo.clear();
+}
+
+// Debounced undo push for rapid parameter typing / spinner nudges so "120" is one undo step instead of three.
+static void PushUndoCoalesced(int tag) {
+    static ULONGLONG lastMs = 0;
+    static int lastTag = -1;
+    const ULONGLONG now = GetTickCount64();
+    if (tag == lastTag && now - lastMs < 700) {
+        lastMs = now;
+        return;
+    }
+    lastTag = tag;
+    lastMs = now;
+    PushUndo();
 }
 
 static void DoUndo() {
     if (g.undo.empty()) { SetStatus(L"Nothing to undo."); return; }
     DoStop();
+    g.redo.push_back(CaptureSnapshot());
+    if (g.redo.size() > MAX_UNDO_STEPS) g.redo.erase(g.redo.begin());
     Snapshot s = std::move(g.undo.back()); g.undo.pop_back();
-    const bool trackCountChanged = s.base.tracks.size() != g.base.tracks.size();       // e.g. a deleted track comes back
-    g.base = std::move(s.base); g.chains = std::move(s.chains); g.zones = std::move(s.zones);
-    if (trackCountChanged && s.muted.size() == g.base.tracks.size()) {
-        g.muted = s.muted; g.solo = s.solo; g.trkVol = s.trkVol; g.trkPan = s.trkPan; g.trkProg = s.trkProg; g.trkIntensity = (s.trkIntensity.size() == g.base.tracks.size()) ? s.trkIntensity : std::vector<double>(g.base.tracks.size(), 100.0);
-    }
-    g.dirty = true;
-    if (trackCountChanged) V.sel = -1;
-    RebuildEverything(true);
-    SetStatus(L"Undone (%u step(s) left).", (unsigned)g.undo.size());
+    ApplySnapshot(std::move(s));
+    SetStatus(L"Undone (%u undo, %u redo left).", (unsigned)g.undo.size(), (unsigned)g.redo.size());
+}
+
+static void DoRedo() {
+    if (g.redo.empty()) { SetStatus(L"Nothing to redo."); return; }
+    DoStop();
+    g.undo.push_back(CaptureSnapshot());
+    if (g.undo.size() > MAX_UNDO_STEPS) g.undo.erase(g.undo.begin());
+    Snapshot s = std::move(g.redo.back()); g.redo.pop_back();
+    ApplySnapshot(std::move(s));
+    SetStatus(L"Redone (%u undo, %u redo left).", (unsigned)g.undo.size(), (unsigned)g.redo.size());
 }
 
 // Bakes the chain(s) into the song.  only < 0: all tracks.
@@ -2278,19 +2301,20 @@ static void DoCommit(int only) {
     if (!g.loaded) return;
     if (g.bypassAll) { SetStatus(L"Switch off \"Bypass all FX\" first - applying uses the effects you are hearing."); return; }
     bool any = false;
-    for (size_t i = 0; i < g.chains.size(); i++) if ((only < 0 || (int)i == only) && ChainActive((int)i)) any = true;
+    for (size_t i = 0; i < g.chains.size(); i++) if ((only < 0 || (int)i == only) && (ChainActive((int)i) || TrackHasOverrides((int)i))) any = true;
     if (!any) { SetStatus(L"There are no active effects to apply."); return; }
     DoStop();
     PushUndo();
     for (size_t i = 0; i < g.chains.size(); i++) {
         if (only >= 0 && (int)i != only) continue;
-        if (ChainActive((int)i)) g.base.tracks[i] = g.preview.tracks[i];
+        if (ChainActive((int)i) || TrackHasOverrides((int)i)) g.base.tracks[i] = g.preview.tracks[i];
         g.chains[i].clear();
         if (i < g.zones.size()) g.zones[i].clear();
+        if (i < g.overrides.size()) g.overrides[i].ClearAll();
     }
     g.dirty = true;
     RebuildEverything(true);
-    SetStatus(L"Effects applied to the song data. Use Undo to take them back.");
+    SetStatus(L"Effects and edited curves applied to the song data. Use Undo to take them back.");
 }
 
 // ===========================================================================
@@ -2313,7 +2337,7 @@ static void MarkerInsertAt(uint32_t tick) {
     for (size_t i = 0; i < g.markers.size(); i++) if (g.markers[i].tick == tick) { MarkerEdit((int)i); return; }   // one marker per position
     std::string txt;
     int bar = 0, beat = 0, tk = 0; BarBeatTick(tick, bar, beat, tk);
-    wchar_t lbl[160]; swprintf(lbl, 160, L"Marker text at bar %d, beat %d (letters and digits only):", bar, beat);
+    wchar_t lbl[160]; swprintf(lbl, 160, L"Marker text at bar %d, beat %d (letters, digits, and spaces):", bar, beat);
     if (!PromptAlnum(L"Insert marker", lbl, "", txt)) return;
     Marker m; m.tick = tick; m.text = txt;
     g.markers.push_back(m); g.selMarker = (int)g.markers.size() - 1; SortMarkers();
@@ -2323,7 +2347,7 @@ static void MarkerInsertAt(uint32_t tick) {
 static void MarkerEdit(int i) {
     if (i < 0 || i >= (int)g.markers.size()) return;
     std::string txt;
-    if (!PromptAlnum(L"Edit marker", L"Marker text (letters and digits only):", g.markers[(size_t)i].text, txt)) return;
+    if (!PromptAlnum(L"Edit marker", L"Marker text (letters, digits, and spaces):", g.markers[(size_t)i].text, txt)) return;
     g.markers[(size_t)i].text = txt; g.selMarker = i;
     MarkersChanged();
 }
@@ -2356,8 +2380,9 @@ static void DeleteTrack(int r) {
     g.base.tracks.erase(g.base.tracks.begin() + (long)i);
     g.chains.erase(g.chains.begin() + (long)i);
     if (i < g.zones.size()) g.zones.erase(g.zones.begin() + (long)i);
-    g.muted.erase(g.muted.begin() + (long)i); g.solo.erase(g.solo.begin() + (long)i);
+    g.muted.erase(g.muted.begin() + (long)i); g.solo.erase(g.solo.begin() + (long)i); if (i < g.trkBypass.size()) g.trkBypass.erase(g.trkBypass.begin() + (long)i);
     g.trkVol.erase(g.trkVol.begin() + (long)i); g.trkPan.erase(g.trkPan.begin() + (long)i); g.trkProg.erase(g.trkProg.begin() + (long)i); if (i < g.trkIntensity.size()) g.trkIntensity.erase(g.trkIntensity.begin() + (long)i);
+    if (i < g.overrides.size()) g.overrides.erase(g.overrides.begin() + (long)i);
     V.sel = std::min(r, (int)g.base.tracks.size() - 1);
     g.dirty = true;
     RebuildEverything(true);
@@ -2391,6 +2416,344 @@ static void ChooseChannel(int r) {
     else SetStatus(L"Track %d: channel %d -> %d.", r + 1, cur + 1, nc + 1);
 }
 
+// ===========================================================================
+//  Korg Style Creator toolkit (v1.8.0): section markers, channel layout, loop-seam checker
+// ===========================================================================
+static const wchar_t* REPORT_CLASS = L"RubatoReport";
+enum { IDC_REP_ACT = 9201 };
+struct ReportState { std::wstring title, text, action; bool acted = false; HWND edit = NULL; };
+static ReportState* s_rep = NULL;
+
+static LRESULT CALLBACK ReportProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        auto mk = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id, int x, int y, int w, int h, DWORD ex = 0) {
+            HWND c = CreateWindowExW(ex, cls, text, WS_CHILD | WS_VISIBLE | style, x, y, w, h, hwnd, (HMENU)(INT_PTR)id, GetModuleHandleW(NULL), NULL);
+            SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE); return c;
+        };
+        s_rep->edit = mk(L"EDIT", s_rep->text.c_str(), ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP, 0, 12, 12, 592, 330, WS_EX_CLIENTEDGE);
+        SendMessageW(s_rep->edit, EM_SETSEL, 0, 0);
+        if (!s_rep->action.empty()) mk(L"BUTTON", s_rep->action.c_str(), BS_PUSHBUTTON | WS_TABSTOP, IDC_REP_ACT, 316, 356, 190, 28);
+        mk(L"BUTTON", L"Close", BS_DEFPUSHBUTTON | WS_TABSTOP, IDCANCEL, 520, 356, 84, 28);
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDC_REP_ACT) { s_rep->acted = true; DestroyWindow(hwnd); }
+        else if (LOWORD(wp) == IDCANCEL) DestroyWindow(hwnd);
+        return 0;
+    case WM_CLOSE: DestroyWindow(hwnd); return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// Modal text report with an optional action button; returns true when the action button was pressed.
+static bool ShowReport(const wchar_t* title, const std::wstring& text, const wchar_t* action) {
+    ReportState st; st.title = title; st.text = text; st.action = action ? action : L"";
+    s_rep = &st;
+    const int cw = 616, ch = 396; const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    RECT r = { 0, 0, cw, ch }; AdjustWindowRectEx(&r, style, FALSE, WS_EX_DLGMODALFRAME);
+    RECT mr = {}; GetWindowRect(g.hwnd, &mr);
+    const int w = r.right - r.left, h = r.bottom - r.top;
+    const int x = mr.left + ((mr.right - mr.left) - w) / 2, y = mr.top + ((mr.bottom - mr.top) - h) / 2;
+    EnableWindow(g.hwnd, FALSE);
+    HWND a = CreateWindowExW(WS_EX_DLGMODALFRAME, REPORT_CLASS, title, style, x, y, w, h, g.hwnd, NULL, GetModuleHandleW(NULL), NULL);
+    if (a) {
+        ShowWindow(a, SW_SHOW); UpdateWindow(a);
+        MSG m = {};
+        while (IsWindow(a) && GetMessage(&m, NULL, 0, 0) > 0)
+            if (!IsDialogMessage(a, &m)) { TranslateMessage(&m); DispatchMessage(&m); }
+    }
+    EnableWindow(g.hwnd, TRUE); SetForegroundWindow(g.hwnd);
+    s_rep = NULL;
+    return st.acted;
+}
+
+static uint32_t BarTicksNow() {
+    const int beat = std::max(1, V.ppq * 4 / std::max(1, V.tsDen));
+    return (uint32_t)(beat * std::max(1, V.tsNum));
+}
+static std::wstring BarBeatText(uint32_t tick) {
+    int bar = 1, beat = 1, tk = 0; BarBeatTick(tick, bar, beat, tk);
+    return L"bar " + std::to_wstring(bar) + L" beat " + std::to_wstring(beat);
+}
+static std::wstring NoteNameW(int key) {
+    static const wchar_t* const n[12] = { L"C", L"C#", L"D", L"D#", L"E", L"F", L"F#", L"G", L"G#", L"A", L"A#", L"B" };
+    return std::wstring(n[key % 12]) + std::to_wstring(key / 12 - 1);
+}
+
+// ---- standard section markers
+static const int KORG_MK_COUNT = 12;
+// the first five are the basic set; the others follow
+static const char* const KORG_MK[KORG_MK_COUNT] = { "i1cv1", "v1cv1", "f1cv1", "b1cv1", "e1cv1",
+                                                    "i2cv1", "i3cv1", "f2cv1", "f3cv1", "f4cv1", "e2cv1", "e3cv1" };
+static const wchar_t* const KORG_MK_LABEL[KORG_MK_COUNT] = { L"i1cv1  (Intro 1)", L"v1cv1  (Variation 1)", L"f1cv1  (Fill 1)", L"b1cv1  (Break)", L"e1cv1  (Ending 1)",
+                                                             L"i2cv1  (Intro 2)", L"i3cv1  (Intro 3)", L"f2cv1  (Fill 2)", L"f3cv1  (Fill 3)", L"f4cv1  (Fill 4)",
+                                                             L"e2cv1  (Ending 2)", L"e3cv1  (Ending 3)" };
+static const int KORG_ORDER12[KORG_MK_COUNT] = { 0, 5, 6, 1, 2, 7, 8, 9, 3, 4, 10, 11 };   // i1 i2 i3 v1 f1 f2 f3 f4 b1 e1 e2 e3
+static const int KORG_SECTION_BARS = 4;
+
+static void SetMarkerAt(uint32_t tick, const std::string& text) {      // one marker per position: an existing one is renamed
+    for (Marker& mk : g.markers) if (mk.tick == tick) { mk.text = text; return; }
+    Marker mk; mk.tick = tick; mk.text = text; g.markers.push_back(mk);
+}
+
+// which == -1: the five basic markers, -2: all twelve,  KORG_SECTION_BARS bars apart, starting at the bar of the start marker; otherwise only marker 'which'.
+static void KorgInsertMarkers(int which) {
+    if (!g.loaded) { SetStatus(L"Open a MIDI file first."); return; }
+    const uint32_t bar = BarTicksNow();
+    const uint32_t t0 = (V.startTick / bar) * bar;
+    if (which == -2) {
+        for (int i = 0; i < KORG_MK_COUNT; i++) SetMarkerAt(t0 + (uint32_t)(i * KORG_SECTION_BARS) * bar, KORG_MK[KORG_ORDER12[i]]);
+        SortMarkers(); MarkersChanged();
+        SetStatus(L"All 12 Korg style markers inserted from %ls, %d bars apart. Delete and re-insert a marker to move a section start.",
+                  BarBeatText(t0).c_str(), KORG_SECTION_BARS);
+    } else if (which < 0) {
+        for (int i = 0; i < 5; i++) SetMarkerAt(t0 + (uint32_t)(i * KORG_SECTION_BARS) * bar, KORG_MK[i]);
+        SortMarkers(); MarkersChanged();
+        SetStatus(L"Korg style markers i1cv1, v1cv1, f1cv1, b1cv1, e1cv1 inserted from %ls, %d bars apart. Delete and re-insert a marker to move a section start.",
+                  BarBeatText(t0).c_str(), KORG_SECTION_BARS);
+    } else if (which < KORG_MK_COUNT) {
+        SetMarkerAt(t0, KORG_MK[which]);
+        SortMarkers(); MarkersChanged();
+        SetStatus(L"Marker \"%ls\" inserted at %ls.", Utf8ToW(KORG_MK[which]).c_str(), BarBeatText(t0).c_str());
+    }
+}
+
+// ---- channel layout: Bass = ch 9, Drums = ch 10, Percussion = ch 11, Accompaniment 1-5 = ch 12-16 (0-based 8, 9, 10, 11-15)
+enum KorgRole { KR_DRUMS = 0, KR_PERC, KR_BASS, KR_ACC };
+
+static std::wstring LowerW(std::wstring s) { for (wchar_t& c : s) if (c >= L'A' && c <= L'Z') c = (wchar_t)(c + 32); return s; }
+static bool HasAnyW(const std::wstring& s, std::initializer_list<const wchar_t*> k) {
+    for (const wchar_t* p : k) if (s.find(p) != std::wstring::npos) return true;
+    return false;
+}
+static int KorgRoleOf(int r) {
+    const TrackVD& d = TV[(size_t)r];
+    if (d.ch == 9) return KR_DRUMS;
+    const std::wstring nm = LowerW(TrackName(g.base.tracks[(size_t)r], r));
+    const int pg = g.trkProg[(size_t)r] >= 0 ? g.trkProg[(size_t)r] : d.prog;
+    if (HasAnyW(nm, { L"drum", L"kit" })) return KR_DRUMS;
+    if ((pg >= 112 && pg <= 119) || pg == 47 || HasAnyW(nm, { L"perc", L"tabla", L"dhol", L"mridang", L"conga", L"bongo", L"cajon", L"pakhawaj", L"ghatam", L"kanjira", L"taal" })) return KR_PERC;
+    if ((pg >= 32 && pg <= 39) || HasAnyW(nm, { L"bass" })) return KR_BASS;
+    return KR_ACC;
+}
+static const wchar_t* KorgRoleName(int role) {
+    static const wchar_t* const n[4] = { L"Drums", L"Percussion", L"Bass", L"Accompaniment" };
+    return n[role < 0 ? 0 : (role > 3 ? 3 : role)];
+}
+static std::wstring KorgChanName(int ch) {
+    if (ch == 8) return L"Bass";
+    if (ch == 9) return L"Drums";
+    if (ch == 10) return L"Perc";
+    if (ch >= 11 && ch <= 15) return L"Acc" + std::to_wstring(ch - 10);
+    return L"-";
+}
+
+// target[r] = wanted 0-based channel (-1: the track has no notes); role[r]; overflow = accompaniment tracks beyond five
+static void KorgPlan(std::vector<int>& target, std::vector<int>& role, int& overflow) {
+    const size_t n = TV.size();
+    target.assign(n, -1); role.assign(n, -1); overflow = 0;
+    bool accUsed[5] = {};
+    for (size_t r = 0; r < n; r++) {
+        if (TV[r].notes.empty()) continue;
+        role[r] = KorgRoleOf((int)r);
+        if (role[r] == KR_DRUMS) target[r] = 9;
+        else if (role[r] == KR_PERC) target[r] = 10;
+        else if (role[r] == KR_BASS) target[r] = 8;
+    }
+    for (size_t r = 0; r < n; r++) {                       // accompaniment tracks that already sit on a free Acc channel stay there
+        if (role[r] != KR_ACC) continue;
+        const int ch = TV[r].ch;
+        if (ch >= 11 && ch <= 15 && !accUsed[ch - 11]) { target[r] = ch; accUsed[ch - 11] = true; }
+    }
+    for (size_t r = 0; r < n; r++) {
+        if (role[r] != KR_ACC || target[r] >= 0) continue;
+        int slot = -1;
+        for (int k = 0; k < 5; k++) if (!accUsed[k]) { slot = k; break; }
+        if (slot >= 0) { accUsed[slot] = true; target[r] = 11 + slot; }
+        else { target[r] = 11 + (overflow % 5); overflow++; }
+    }
+}
+
+static void KorgChannels() {
+    if (!g.loaded) { SetStatus(L"Open a MIDI file first."); return; }
+    std::vector<int> target, role; int overflow = 0;
+    KorgPlan(target, role, overflow);
+    std::wstring t = L"Korg Pa style channel layout:  Bass = ch 9,  Drums = ch 10,  Percussion = ch 11,  Accompaniment 1-5 = ch 12-16.\r\n"
+                     L"The role of a track is guessed from its channel, name and instrument (GM program).\r\n\r\n";
+    int changes = 0;
+    for (size_t r = 0; r < TV.size(); r++) {
+        if (target[r] < 0) continue;
+        const int cur = TV[r].ch;
+        const bool ok = cur == target[r];
+        if (!ok) changes++;
+        t += L"Track " + std::to_wstring(r + 1) + L"  " + TrackName(g.base.tracks[r], (int)r) + L":  " + KorgRoleName(role[r]) +
+             L",  now ch " + std::to_wstring(cur + 1) + (ok ? L"  -  OK (" : L"  ->  ch ") +
+             (ok ? KorgChanName(cur) + L")" : std::to_wstring(target[r] + 1) + L" (" + KorgChanName(target[r]) + L")") + L"\r\n";
+    }
+    if (overflow > 0)
+        t += L"\r\nWarning: " + std::to_wstring(overflow) + L" accompaniment track(s) beyond five share a channel with another one. "
+             L"Korg styles have only five accompaniment channels (Acc1-Acc5): merge or delete tracks.\r\n";
+    if (changes == 0) {
+        t += L"\r\nAll tracks are already on the Korg channels.";
+        ShowReport(L"Korg channels", t, NULL);
+        SetStatus(L"Korg channel check: all tracks are on the right channels.");
+        return;
+    }
+    t += L"\r\n" + std::to_wstring(changes) + L" track(s) would move. Undo (Ctrl+Z) brings the old channels back.";
+    if (!ShowReport(L"Korg channels", t, L"Assign Korg channels")) return;
+    DoStop();
+    PushUndo();
+    for (size_t r = 0; r < TV.size(); r++) {
+        if (target[r] < 0 || target[r] == TV[r].ch) continue;
+        const int cur = TV[r].ch, nc = target[r];
+        for (mc::Event& e : g.base.tracks[r].events)
+            if (e.IsChannel() && e.Channel() == cur) e.status = (uint8_t)((e.status & 0xF0) | nc);
+    }
+    g.dirty = true;
+    RebuildEverything(true);
+    SetStatus(L"%d track(s) moved to the Korg channels. Undo (Ctrl+Z) brings the old channels back.", changes);
+}
+
+// ---- loop-seam checker: nothing may hang across a section marker (the style loops there)
+typedef std::vector<std::pair<uint32_t, int> > CurveV;
+struct SeamIssue { int track = 0, ch = 0, kind = 0, key = 0; uint32_t boundary = 0, s = 0, e = 0; };   // kind 0 = note, 1 = pitch bend, 2 = sustain pedal
+
+static void SeamScan(const mc::Song& s, const std::vector<uint32_t>& bounds, std::vector<SeamIssue>& out) {
+    out.clear();
+    for (size_t r = 0; r < s.tracks.size(); r++) {
+        std::vector<mc::Note> notes; std::vector<mc::Event> others;
+        mc::ExtractNotes(s.tracks[r], notes, others);
+        CurveV pb[16], ped[16]; std::vector<uint32_t> on[16];
+        for (const mc::Event& e : others) {
+            if (!e.IsChannel()) continue;
+            const int hi = e.status & 0xF0, ch = e.Channel();
+            if (hi == 0xE0) pb[ch].push_back(std::make_pair(e.tick, (int)(e.d1 | (e.d2 << 7))));
+            else if (hi == 0xB0 && e.d1 == 64) ped[ch].push_back(std::make_pair(e.tick, (int)e.d2));
+        }
+        for (const mc::Note& n : notes) on[n.ch & 15].push_back(n.start);
+        auto byTick = [](const std::pair<uint32_t, int>& a, const std::pair<uint32_t, int>& b) { return a.first < b.first; };
+        for (int c = 0; c < 16; c++) {
+            std::stable_sort(pb[c].begin(), pb[c].end(), byTick);
+            std::stable_sort(ped[c].begin(), ped[c].end(), byTick);
+            std::sort(on[c].begin(), on[c].end());
+        }
+        const double toCents = s.bendRange * 100.0 / 8192.0;
+        for (uint32_t b : bounds) {
+            for (const mc::Note& n : notes)
+                if (n.ch != 9 && n.start < b && n.end > b) {
+                    SeamIssue i; i.track = (int)r; i.ch = n.ch; i.kind = 0; i.key = n.key; i.boundary = b; i.s = n.start; i.e = n.end;
+                    out.push_back(i);
+                }
+            for (int c = 0; c < 16; c++) {
+                if (c == 9) continue;
+                auto itOn = std::lower_bound(on[c].begin(), on[c].end(), b);
+                const uint32_t nextOn = itOn == on[c].end() ? 0xFFFFFFFFu : *itOn;
+                for (int kind = 1; kind <= 2; kind++) {
+                    const CurveV& cv = kind == 1 ? pb[c] : ped[c];
+                    if (cv.empty()) continue;
+                    auto lb = std::lower_bound(cv.begin(), cv.end(), b,
+                        [](const std::pair<uint32_t, int>& p, uint32_t v) { return p.first < v; });
+                    if (lb == cv.begin()) continue;
+                    const int last = (lb - 1)->second;                         // value in force just before the seam
+                    const bool hang = kind == 1 ? std::fabs((double)(last - 8192) * toCents) >= 10.0 : last >= 64;
+                    if (!hang) continue;
+                    bool reset = false;                                          // something at the seam (before the next note) sets it again
+                    for (auto q = lb; q != cv.end() && q->first <= nextOn; ++q)
+                        if (kind == 1 || q->second < 64) { reset = true; break; }
+                    if (reset) continue;
+                    SeamIssue i; i.track = (int)r; i.ch = c; i.kind = kind; i.key = last; i.boundary = b;
+                    out.push_back(i);
+                }
+            }
+        }
+    }
+}
+
+// Cuts notes at the seams and centres pitch bend / releases the pedal where they hang.
+static void SeamFix(mc::Song& s, const std::vector<uint32_t>& bounds) {
+    std::vector<SeamIssue> iss; SeamScan(s, bounds, iss);
+    for (size_t r = 0; r < s.tracks.size(); r++) {
+        bool cut = false;
+        for (const SeamIssue& i : iss) if (i.track == (int)r && i.kind == 0) cut = true;
+        if (cut) {
+            std::vector<mc::Note> notes; std::vector<mc::Event> others;
+            mc::ExtractNotes(s.tracks[r], notes, others);
+            for (mc::Note& n : notes) {
+                if (n.ch == 9) continue;
+                for (uint32_t b : bounds) if (n.start < b && n.end > b) { n.end = b; break; }
+            }
+            mc::RebuildTrack(s.tracks[r], notes, others);
+        }
+        bool add = false;
+        for (const SeamIssue& i : iss) {
+            if (i.track != (int)r || i.kind == 0) continue;
+            mc::Event e; e.tick = i.boundary;
+            if (i.kind == 1) { e.status = (uint8_t)(0xE0 | i.ch); e.d1 = 0; e.d2 = 64; }
+            else             { e.status = (uint8_t)(0xB0 | i.ch); e.d1 = 64; e.d2 = 0; }
+            s.tracks[r].events.push_back(e); add = true;
+        }
+        if (add) {
+            mc::SortTrack(s.tracks[r]);
+            for (const mc::Event& e : s.tracks[r].events) s.tracks[r].endTick = std::max(s.tracks[r].endTick, e.tick);
+        }
+    }
+}
+
+static std::wstring SeamLabel(uint32_t b) {
+    std::wstring t;
+    for (const Marker& mk : g.markers) if (mk.tick == b) t = L"\"" + Utf8ToW(mk.text) + L"\" ";
+    if (t.empty()) t = L"song end ";
+    return t + L"(" + BarBeatText(b) + L")";
+}
+
+static void KorgSeamCheck() {
+    if (!g.loaded) { SetStatus(L"Open a MIDI file first."); return; }
+    if (g.markers.empty()) {
+        SetStatus(L"The Marker Track is empty: insert the section markers first (Korg Style menu).");
+        MessageBoxW(g.hwnd, L"The Marker Track is empty.\r\n\r\nInsert the section markers first (Korg Style > Insert all 5 section markers, or double-click the Marker Track).",
+                    L"Korg loop seams", MB_ICONINFORMATION);
+        return;
+    }
+    std::vector<uint32_t> bounds;
+    for (const Marker& mk : g.markers) if (mk.tick > 0) bounds.push_back(mk.tick);
+    if (V.lenTicks > 0) bounds.push_back(V.lenTicks);                          // the last section loops at the end of the song
+    std::sort(bounds.begin(), bounds.end());
+    bounds.erase(std::unique(bounds.begin(), bounds.end()), bounds.end());
+    std::vector<SeamIssue> iss;
+    SeamScan(g.preview, bounds, iss);                                          // what you hear and export
+    if (iss.empty()) {
+        SetStatus(L"Loop seams are clean: nothing hangs across the %d section boundaries.", (int)bounds.size());
+        MessageBoxW(g.hwnd, L"No note, pitch bend or sustain pedal hangs across a section marker (or the end of the song).", L"Korg loop seams", MB_ICONINFORMATION);
+        return;
+    }
+    int nNote = 0, nBend = 0, nPed = 0;
+    for (const SeamIssue& i : iss) { if (i.kind == 0) nNote++; else if (i.kind == 1) nBend++; else nPed++; }
+    std::wstring t = std::to_wstring(iss.size()) + L" problem(s) at the section seams:  " + std::to_wstring(nNote) + L" hanging note(s),  " +
+                     std::to_wstring(nBend) + L" pitch bend(s) off centre,  " + std::to_wstring(nPed) + L" sustain pedal(s) held.\r\n\r\n";
+    const size_t shown = std::min<size_t>(iss.size(), 80);
+    for (size_t k = 0; k < shown; k++) {
+        const SeamIssue& i = iss[k];
+        t += L"Track " + std::to_wstring(i.track + 1) + L" " + TrackName(g.base.tracks[(size_t)i.track], i.track) + L", ch " + std::to_wstring(i.ch + 1) +
+             L" at " + SeamLabel(i.boundary) + L":  ";
+        if (i.kind == 0) t += L"note " + NoteNameW(i.key) + L" (" + BarBeatText(i.s) + L" to " + BarBeatText(i.e) + L") sounds across the seam";
+        else if (i.kind == 1) t += L"pitch bend stays at " + std::to_wstring(mc::RoundI((i.key - 8192) * g.bendRange * 100.0 / 8192.0)) + L" cents";
+        else t += L"sustain pedal is still down";
+        t += L"\r\n";
+    }
+    if (iss.size() > shown) t += L"... and " + std::to_wstring(iss.size() - shown) + L" more.\r\n";
+    t += L"\r\n\"Fix seams\" cuts the hanging notes at the marker, centres the pitch bend and releases the pedal there. "
+         L"Active effects are applied to the song data first. Undo (Ctrl+Z) takes it all back.";
+    if (!ShowReport(L"Korg loop seams", t, L"Fix seams")) return;
+    bool anyActive = false;
+    for (size_t i = 0; i < g.chains.size(); i++) if (ChainActive((int)i)) anyActive = true;
+    if (anyActive) DoCommit(-1); else { DoStop(); PushUndo(); }
+    SeamFix(g.base, bounds);
+    g.dirty = true;
+    RebuildEverything(true);
+    SetStatus(L"Loop seams fixed (%d problem(s)). Undo (Ctrl+Z) takes it back.", (int)iss.size());
+}
+
 static void TogglePlay() {                                                  // Space bar
     if (!g.loaded) return;
     if (g.player.IsPlaying()) DoStop(); else DoPlayAt(V.startTick);
@@ -2415,7 +2778,8 @@ static std::string SerializeProject() {
              V.laneOn[0] ? 1 : 0, V.laneOn[1] ? 1 : 0, V.laneOn[2] ? 1 : 0, V.laneOn[3] ? 1 : 0, V.laneOn[4] ? 1 : 0, V.laneOn[5] ? 1 : 0);
     o += b;
     for (size_t i = 0; i < g.base.tracks.size(); i++) {
-        snprintf(b, sizeof b, "track=%u;%d;%d;%d;%d;%d;%.6g\r\n", (unsigned)i, (int)g.muted[i], (int)g.solo[i], g.trkVol[i], g.trkPan[i], g.trkProg[i], i < g.trkIntensity.size() ? g.trkIntensity[i] : 100.0);
+        snprintf(b, sizeof b, "track=%u;%d;%d;%d;%d;%d;%.6g;%d\r\n", (unsigned)i, (int)g.muted[i], (int)g.solo[i], g.trkVol[i], g.trkPan[i], g.trkProg[i],
+                 i < g.trkIntensity.size() ? g.trkIntensity[i] : 100.0, (i < g.trkBypass.size() && g.trkBypass[i]) ? 1 : 0);
         o += b;
         for (const ChainItem& it : g.chains[i]) {
             snprintf(b, sizeof b, "fx=%u;%s;%d", (unsigned)i, WToUtf8(mc::GetFxDesc(it.type).id).c_str(), it.enabled ? 1 : 0);
@@ -2436,6 +2800,14 @@ static std::string SerializeProject() {
             }
         }
     }
+    for (size_t i = 0; i < g.overrides.size(); i++) {
+        for (int l = 0; l < mc::OVL_COUNT; l++) {
+            for (const mc::CurvePoint& pt : g.overrides[i].lane[l]) {
+                snprintf(b, sizeof b, "ovr=%u;%d;%u;%d;%d;%d\r\n", (unsigned)i, l, (unsigned)pt.tick, pt.value, (int)pt.mode, pt.seg);
+                o += b;
+            }
+        }
+    }
     for (const Marker& m : g.markers) { snprintf(b, sizeof b, "marker=%u;", (unsigned)m.tick); o += b; o += m.text + "\r\n"; }
     mc::Song song = g.base;                       // the committed song (the chains above are the live, not yet applied part)
     o += "midi=" + B64Enc(mc::WriteSMF(song)) + "\r\n";
@@ -2453,7 +2825,7 @@ static void LoadProject(const std::wstring& path) {
     if (!ReadAll(path, bytes)) { MessageBoxW(g.hwnd, L"Cannot read the project file.", APP_TITLE, MB_ICONERROR); RemoveRecent(FullPath(path)); return; }
     const std::string txt(bytes.begin(), bytes.end());
     std::string midi, source, lanes;
-    std::vector<std::string> trackL, fxL, markL, zoneL, zfxL;
+    std::vector<std::string> trackL, fxL, markL, zoneL, zfxL, ovrL;
     double bend = 2.0, zoom = V.pxPerBeat; int rowh = V.rowH, sel = -1, ghost = 1, bypass = 0; unsigned startTick = 0;
     bool header = false;
     size_t pos = 0;
@@ -2478,6 +2850,7 @@ static void LoadProject(const std::wstring& path) {
             else if (line.compare(0, 5, "zone=") == 0) zoneL.push_back(line.substr(5));
             else if (line.compare(0, 4, "zfx=") == 0) zfxL.push_back(line.substr(4));
             else if (line.compare(0, 7, "marker=") == 0) markL.push_back(line.substr(7));
+            else if (line.compare(0, 4, "ovr=") == 0) ovrL.push_back(line.substr(4));
         }
         if (e >= txt.size()) break;
     }
@@ -2491,7 +2864,25 @@ static void LoadProject(const std::wstring& path) {
     g.bendRange = std::max(0.5, std::min(24.0, bend)); g.base.bendRange = g.bendRange;
     g.path = Utf8ToW(source); g.projPath = FullPath(path); g.loaded = true; g.dirty = false;
     g.undo.clear();
-    g.muted.assign(n, 0); g.solo.assign(n, 0); g.trkVol.assign(n, -1); g.trkPan.assign(n, -1); g.trkProg.assign(n, -1); g.trkIntensity.assign(n, 100.0);
+    g.redo.clear();
+    g.muted.assign(n, 0); g.solo.assign(n, 0); g.trkBypass.assign(n, 0); g.trkVol.assign(n, -1); g.trkPan.assign(n, -1); g.trkProg.assign(n, -1); g.trkIntensity.assign(n, 100.0);
+    g.overrides.assign(n, mc::TrackOverrides());
+    for (const std::string& ov : ovrL) {
+        std::vector<std::string> k = SplitSemi(ov);
+        if (k.size() < 4) continue;
+        const size_t ti = (size_t)atoi(k[0].c_str());
+        const int ln = atoi(k[1].c_str());
+        if (ti >= n || ln < 0 || ln >= mc::OVL_COUNT) continue;
+        mc::CurvePoint pt;
+        pt.tick = (uint32_t)strtoul(k[2].c_str(), NULL, 10);
+        pt.value = atoi(k[3].c_str());
+        pt.mode = (k.size() >= 5) ? (uint8_t)std::max(0, std::min(2, atoi(k[4].c_str()))) : 0;
+        pt.seg = (k.size() >= 6) ? std::max(0, atoi(k[5].c_str())) : 0;
+        g.overrides[ti].lane[ln].push_back(pt);
+    }
+    for (size_t ti = 0; ti < n; ti++)
+        for (int ln = 0; ln < mc::OVL_COUNT; ln++)
+            g.overrides[ti].ClampAndSort(ln);
     g.chains.assign(n, Chain());
     g.zones.assign(n, std::vector<Zone>());
     for (const std::string& t : trackL) {
@@ -2500,7 +2891,9 @@ static void LoadProject(const std::wstring& path) {
         const size_t i = (size_t)atoi(k[0].c_str()); if (i >= n) continue;
         g.muted[i] = atoi(k[1].c_str()) != 0; g.solo[i] = atoi(k[2].c_str()) != 0;
         g.trkVol[i] = std::max(-1, std::min(127, atoi(k[3].c_str()))); g.trkPan[i] = std::max(-1, std::min(127, atoi(k[4].c_str())));
-        g.trkProg[i] = std::max(-1, std::min(127, atoi(k[5].c_str()))); if (k.size() >= 7) g.trkIntensity[i] = std::max(0.0, std::min(200.0, strtod(k[6].c_str(), NULL)));
+        g.trkProg[i] = std::max(-1, std::min(127, atoi(k[5].c_str())));
+        if (k.size() >= 7) g.trkIntensity[i] = std::max(0.0, std::min(200.0, strtod(k[6].c_str(), NULL)));
+        if (k.size() >= 8) g.trkBypass[i] = atoi(k[7].c_str()) != 0;
     }
     // one effect from its fields; 'o' is the index of the effect id (fx= lines: 1, zfx= lines: 2)
     auto loadItem = [&](const std::vector<std::string>& k, size_t o, ChainItem& c) -> bool {
@@ -2607,6 +3000,19 @@ static void OpenAny(const std::wstring& path) {
     if (HasExt(path, L".rpj")) LoadProject(path); else LoadFile(path);
 }
 
+static void ToggleTrackAB(int r) {
+    if (r < 0 || r >= (int)g.base.tracks.size()) return;
+    if (g.trkBypass.size() != g.base.tracks.size()) g.trkBypass.resize(g.base.tracks.size(), 0);
+    g.trkBypass[(size_t)r] = g.trkBypass[(size_t)r] ? 0 : 1;
+    RecomputeTrack(r);
+    RefreshAfterRecompute();
+    SyncDialog();
+    if (g.player.IsPlaying()) SetTimer(g.hwnd, 2, 150, NULL);
+    const bool isA = g.trkBypass[(size_t)r] != 0;
+    SetStatus(L"Track %d A/B -> %ls", r + 1, isA ? L"A (original / FX bypassed)" : L"B (processed / FX active)");
+    if (!g.dirty) { g.dirty = true; UpdateTitle(); }
+}
+
 static void SetBypass(bool on) {
     g.bypassAll = on;
     if (g.hTb) SendMessageW(g.hTb, TB_CHECKBUTTON, ID_BYPASS, MAKELPARAM(on ? TRUE : FALSE, 0));
@@ -2702,7 +3108,7 @@ static const wchar_t* HELP_TEXT =
     L"8. Marker Track (top row): double-click to insert a text marker (letters and digits only), double-click a marker to edit it, \r\n"
     L"right-click for the menu, Delete removes the selected marker. Markers are written into the exported MIDI file.\r\n\r\n"
     L"9. Right-click a track to delete it (asks first, Undo brings it back). Click the Ch box to move a track to another MIDI channel.\r\n\r\n"
-    L"10. Space bar = play / stop. Clicking the ruler while the music plays continues from there.\r\n\r\n"
+    L"10. Space bar = play / stop. Clicking the ruler seeks and plays from that bar (whether stopped or already playing).\r\n\r\n"
     L"11. ADSR Envelope (Insert > ADSR Envelope, or Presets > ADSR envelope styles for ready-made shapes): gives the notes of a track an attack, "
     L"decay, sustain and release. It multiplies with whatever the effects above it wrote to Expression / Breath, so add it after any other effect, or use it alone.\r\n\r\n"
     L"12. File menu: Save project (*.rpj) keeps the song, effect chains, mixer and markers; Export MIDI file always writes format 0. \r\n"
@@ -2710,7 +3116,7 @@ static const wchar_t* HELP_TEXT =
     L"13. The buttons at the bottom (PITCH, EXP, MOD, BREATH, VOL, VEL, Original) have an LED in the colour of their graph: grey = hidden, lit = shown.\r\n\r\n"
     L"14. Flags on the selected track's strip: red triangle (top) = phrase start found by the Phrase Finder; green diamond (top) = breath point at the "
     L"end of a phrase (Breath & Phrase Dynamics); orange disc (bottom) = phrase start used by Human Pitch / Mod / Expr.\r\n\r\n"
-    L"15. MFX Chain dialog: it becomes see-through while the mouse is outside it and opaque again when the mouse returns. Tab / Shift+Tab move through "
+    L"15. MFX Chain dialog: it is see-through while the Transparent box is checked and opaque when it is unchecked, wherever the mouse is. Tab / Shift+Tab move through "
     L"all boxes and buttons, Insert / Delete insert / delete an effect, Esc closes it. It opens in the middle of the main window, and Rubato itself "
     L"always starts in the middle of the screen.\r\n\r\n"
     L"16. Tool tips: rest the mouse on a button, a box, a column heading, the ruler, a selection handle, a marker or a flag and a short explanation appears. "
@@ -2718,15 +3124,24 @@ static const wchar_t* HELP_TEXT =
     L"17. Sections: in the MFX Chain dialog, the Section box chooses what you edit. \"Whole track\" is the normal chain. Add creates a section with its own "
     L"bar range (From / To; the bars of the ruler selection are used if there is one) and its own effects, for example one set of effects on bars 2-4 and another on bars 5-10. "
     L"Sections run after the whole-track chain and work only on their bars; put a Phrase Finder inside a section that uses Human Pitch or Breath effects. "
-    L"The Transparent box switches the see-through behaviour of the dialog on or off.\r\n\r\n"
+    L"The Transparent box makes the dialog see-through (checked) or opaque (unchecked), whatever the mouse position.\r\n\r\n"
     L"19. The chain dialog shows a red banner (with a button to switch it off) while \"Bypass FX\" is on, and a line with the name of the preset that the chain "
     L"or section came from (\"edited\" once you change it). The track strip shows the same preset names after the track name.\r\n\r\n"
+    L"20. CC Remapper & Range Scaler (Insert menu, or Presets > Synth compatibility): different synths and keyboards listen to different controllers. "
+    L"Source and Destination are chosen by name (Expression, Breath, Modulation, Volume, Brightness, Channel Aftertouch ...). It reads one controller, rescales or curves it and writes it to another one, "
+    L"or compresses / clamps it in place (Out min / Out max). Put it at the bottom of the chain.\r\n\r\n"
+    L"21. Korg Style menu: inserts the section markers (basic set i1cv1, v1cv1, f1cv1, b1cv1, e1cv1; also i2cv1, i3cv1, f2cv1, f3cv1, f4cv1, e2cv1, e3cv1) at the start position; checks and assigns the Korg channel layout "
+    L"(Bass 9, Drums 10, Percussion 11, Acc1-5 12-16); and checks the loop seams: no note, pitch bend or sustain pedal may hang across a section marker. "
+    L"The seam checker can fix what it finds (Undo is available).\r\n\r\n"
+    L"22. File > Export MIDI file (format 1, separate tracks) keeps every track with its name for a DAW; the tempo and time signature go into the first track. "
+    L"The normal Export (Ctrl+Shift+S) stays format 0, which hardware arrangers expect.\r\n\r\n"
     L"Mouse: wheel = scroll tracks, Shift+wheel or touch-pad sideways swipe = scroll time, Ctrl+wheel = zoom. Click a strip to set the "
     L"start position (blue line). The overview above the ruler jumps to any part of the song.";
 
 // ===========================================================================
 //  MFX Chain dialog (modeless)
 // ===========================================================================
+static const BYTE DLG_ALPHA_SEE_THROUGH = 140;      // opacity of the chain dialog while "Transparent" is checked
 static bool LoadDlgTransparent() {
     HKEY k; DWORD v = 1, sz = sizeof v, type = 0;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Rubato", 0, KEY_READ, &k) == ERROR_SUCCESS) {
@@ -2947,6 +3362,56 @@ static void DlgUpdateDesc() {
     SetDescText(v);
 }
 
+// ---- drop-down lists of the CC Remapper: only the DEFINED, continuous (0-127) controllers of the MIDI CC list, in CC number order,
+// then Channel Aftertouch (128).  Left out: undefined CCs, switches (pedals, portamento / legato on-off, local, omni, mono / poly),
+// Bank Select, Data Entry, LSB controllers (32-63), data increment / decrement, RPN / NRPN, velocity prefix, channel mode messages and pitch bend.
+struct CcChoice { int v; const wchar_t* name; };
+static const CcChoice CC_CHOICES[] = {
+    { 1,  L"CC 1  -  Modulation Wheel" },
+    { 2,  L"CC 2  -  Breath Controller" },
+    { 4,  L"CC 4  -  Foot Pedal" },
+    { 5,  L"CC 5  -  Portamento Time" },
+    { 7,  L"CC 7  -  Volume" },
+    { 8,  L"CC 8  -  Balance" },
+    { 10, L"CC 10  -  Pan" },
+    { 11, L"CC 11  -  Expression" },
+    { 12, L"CC 12  -  Effect Ctrl 1" },
+    { 13, L"CC 13  -  Effect Ctrl 2" },
+    { 16, L"CC 16  -  General Purpose 1" },
+    { 17, L"CC 17  -  General Purpose 2" },
+    { 18, L"CC 18  -  General Purpose 3" },
+    { 19, L"CC 19  -  General Purpose 4" },
+    { 70, L"CC 70  -  Sound (Variation)" },
+    { 71, L"CC 71  -  Sound (Resonance)" },
+    { 72, L"CC 72  -  Sound (Release Time)" },
+    { 73, L"CC 73  -  Sound (Attack Time)" },
+    { 74, L"CC 74  -  (Brightness/Cutoff)" },
+    { 75, L"CC 75  -  Sound Ctrl 6" },
+    { 76, L"CC 76  -  Sound Ctrl 7" },
+    { 77, L"CC 77  -  Sound Ctrl 8" },
+    { 78, L"CC 78  -  Sound Ctrl 9" },
+    { 79, L"CC 79  -  Sound Ctrl 10" },
+    { 80, L"CC 80  -  General Purpose 5" },
+    { 81, L"CC 81  -  General Purpose 6" },
+    { 84, L"CC 84  -  Portamento Amount" },
+    { 91, L"CC 91  -  Eff Depth (Reverb)" },
+    { 92, L"CC 92  -  Eff Depth (Tremolo)" },
+    { 93, L"CC 93  -  Eff Depth (Chorus)" },
+    { 94, L"CC 94  -  Eff Depth (Detune)" },
+    { 95, L"CC 95  -  Eff Depth (Phaser)" },
+    { 128, L"Channel Aftertouch" },
+};
+static void CcFillCombo(HWND cb) {
+    for (const CcChoice& c : CC_CHOICES) {
+        const int i = (int)SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)c.name);
+        SendMessageW(cb, CB_SETITEMDATA, (WPARAM)i, (LPARAM)c.v);
+    }
+}
+static void CcSelectCombo(HWND cb, int v) {
+    const int n = (int)SendMessageW(cb, CB_GETCOUNT, 0, 0);
+    for (int i = 0; i < n; i++) if ((int)SendMessageW(cb, CB_GETITEMDATA, (WPARAM)i, 0) == v) { SendMessageW(cb, CB_SETCURSEL, (WPARAM)i, 0); return; }
+}
+
 static void DlgLayoutParams(int W) {
     DlgState& d = g.dlg;
     const int M = 6, rows = 5, rowH = 26, y = d.paramY;
@@ -2957,6 +3422,7 @@ static void DlgLayoutParams(int W) {
         MoveWindow(d.lbl[k], x0 + 4, y + row * rowH + 3, lw - 4, 20, TRUE);
         MoveWindow(d.ed[k], x0 + lw, y + row * rowH, PARAM_EW, 22, TRUE);
         SendMessageW(d.spin[k], UDM_SETBUDDY, (WPARAM)d.ed[k], 0);              // the spinner snaps to the edit box again
+        if (k < 2) MoveWindow(d.cmb[k], x0 + lw, y + row * rowH, 170, 260, TRUE);
     }
 }
 static void DlgShowParams() {
@@ -2966,8 +3432,13 @@ static void DlgShowParams() {
     for (int k = 0; k < mc::FX_MAXP; k++) {
         bool on = it && k < mc::GetFxDesc(it->type).np;
         ShowWindow(g.dlg.lbl[k], on ? SW_SHOW : SW_HIDE);
-        ShowWindow(g.dlg.ed[k], on ? SW_SHOW : SW_HIDE);
-        ShowWindow(g.dlg.spin[k], on ? SW_SHOW : SW_HIDE);
+        const bool asCombo = on && k < 2 && it->type == mc::FX_CCREMAP;          // named controller list instead of a number box
+        ShowWindow(g.dlg.ed[k], (on && !asCombo) ? SW_SHOW : SW_HIDE);
+        ShowWindow(g.dlg.spin[k], (on && !asCombo) ? SW_SHOW : SW_HIDE);
+        if (k < 2) {
+            ShowWindow(g.dlg.cmb[k], asCombo ? SW_SHOW : SW_HIDE);
+            if (asCombo) CcSelectCombo(g.dlg.cmb[k], mc::RoundI(it->p[k]));
+        }
         if (on) {
             SetWindowTextW(g.dlg.lbl[k], mc::GetFxDesc(it->type).label[k]);
             wchar_t b[40]; swprintf(b, 40, L"%g", it->p[k]);
@@ -3047,6 +3518,7 @@ static void DlgShowZoneRange() {                          // From / To boxes of 
 static void DlgZoneRangeEdited() {
     if (g.dlg.refreshing) return;
     Zone* z = DlgZone(); if (!z) return;
+    PushUndoCoalesced(100 + g.dlg.zone);
     double v = 0.0;
     if (EditNumber(g.dlg.zedFrom, v)) z->fromBar = std::max(1, std::min(9999, (int)v));
     if (EditNumber(g.dlg.zedTo, v))   z->toBar   = std::max(1, std::min(9999, (int)v));
@@ -3100,6 +3572,7 @@ static void DlgInsert() {
     int cmd = (int)TrackPopupMenu(m, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_BOTTOMALIGN, r.left, r.top, 0, g.dlg.hwnd, NULL);
     DestroyMenu(m);
     if (cmd < ID_FXMENU0 || cmd >= ID_FXMENU0 + mc::FX_COUNT) return;
+    PushUndo();
     ChainItem ni = MakeItem(cmd - ID_FXMENU0);
     int at = DlgSel() >= 0 ? DlgSel() + 1 : (int)c->size();
     c->insert(c->begin() + at, ni);
@@ -3111,6 +3584,7 @@ static void DlgInsert() {
 static void DlgDelete() {
     Chain* c = DlgChain(); int s = DlgSel();
     if (!c || s < 0 || s >= (int)c->size()) return;
+    PushUndo();
     c->erase(c->begin() + s);
     DlgFillList(std::min(s, (int)c->size() - 1));
     OnChainChanged(g.dlg.track);
@@ -3120,6 +3594,7 @@ static void DlgDelete() {
 static void DlgMove(int dir) {
     Chain* c = DlgChain(); int s = DlgSel();
     if (!c || s < 0 || s + dir < 0 || s + dir >= (int)c->size()) return;
+    PushUndo();
     std::swap((*c)[(size_t)s], (*c)[(size_t)(s + dir)]);
     DlgFillList(s + dir);
     OnChainChanged(g.dlg.track);
@@ -3129,6 +3604,7 @@ static void DlgMove(int dir) {
 static void DlgParamEdited() {
     if (g.dlg.refreshing) return;
     ChainItem* it = DlgItem(); if (!it) return;
+    PushUndoCoalesced(200 + DlgSel() * 2 + (g.dlg.zone + 2));
     const mc::FxDesc& d = mc::GetFxDesc(it->type);
     for (int k = 0; k < d.np; k++) {
         double v;
@@ -3181,6 +3657,7 @@ static void DlgAddZone() {
         z.fromBar = (int)(V.selStart / (uint32_t)barTicks) + 1;
         z.toBar = (int)((V.selEnd - 1) / (uint32_t)barTicks) + 1;
     }
+    PushUndo();
     g.zones[(size_t)t].push_back(z);
     g.dlg.zone = (int)g.zones[(size_t)t].size() - 1;
     DlgFillZones(); DlgShowZoneRange(); DlgFillList(0);
@@ -3193,6 +3670,7 @@ static void DlgDeleteZone() {
     Zone* z = DlgZone(); if (!z) return;
     if (!z->chain.empty() &&
         MessageBoxW(g.dlg.hwnd, L"Delete this section and all its effects?", APP_TITLE, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
+    PushUndo();
     g.zones[(size_t)g.dlg.track].erase(g.zones[(size_t)g.dlg.track].begin() + g.dlg.zone);
     g.dlg.zone = -1;
     DlgFillZones(); DlgShowZoneRange(); DlgFillList(0);
@@ -3201,6 +3679,7 @@ static void DlgDeleteZone() {
 
 static void DlgReroll() {
     ChainItem* it = DlgItem(); if (!it || mc::GetFxDesc(it->type).seedIdx < 0) return;
+    PushUndo();
     it->seed = NewSeed();
     const mc::FxDesc& d = mc::GetFxDesc(it->type);
     if (d.seedIdx >= 0 && mc::RoundI(it->p[d.seedIdx]) != 0) {
@@ -3215,6 +3694,7 @@ static void DlgReroll() {
 static void DlgAddAdsrStyle(int style) {
     Chain* c = DlgChain();
     if (!c) { SetStatus(L"Select a track first."); return; }
+    PushUndo();
     ChainItem ni = MakeItem(mc::FX_ADSR);
     const mc::AdsrStyle& st = mc::GetAdsrStyle(style);
     for (int k = 0; k < 9; k++) ni.p[k] = mc::ClampParam(mc::FX_ADSR, k, st.p[k]);
@@ -3233,12 +3713,13 @@ static void DlgAddTuning(const Chain& items, const std::wstring& label) {
     DlgFillList((int)c->size() - 1);
     OnChainChanged(g.dlg.track);
     DlgUpdateDesc();
-    SetStatus(L"Tuning \"%ls\" added at the end of the chain.", label.c_str());
+    SetStatus(L"\"%ls\" added at the end of the chain.", label.c_str());
 }
 
 static void ApplyPresetItems(const Chain& items, const std::wstring& label) {
     Chain* c = DlgChain();
     if (!c) { SetStatus(L"Select a track first."); return; }
+    PushUndo();
     *c = items;
     for (size_t i = 0; i < c->size(); i++) {
         ChainItem& it = (*c)[i];
@@ -3411,39 +3892,243 @@ static void DlgLearnFromMidi() {
     }
 }
 
-static void DlgPresets() {
-    if (!DlgChain()) { SetStatus(L"Select a track first."); return; }
+static const wchar_t* FAV_CLASS = L"RubatoFavDlg";
+enum { IDC_FAV_FILTER = 9301, IDC_FAV_LIST, IDC_FAV_CLEAR, IDC_FAV_COUNT };
+struct FavDlgState {
+    FavoriteStore working;
+    std::vector<size_t> shownIndices;
+    bool ok = false;
+    bool refreshing = false;
+    HWND edFilter = NULL, list = NULL, lblCount = NULL;
+};
+static FavDlgState* s_fav = NULL;
+
+static bool ContainsICase(const std::wstring& hay, const std::wstring& needle) {
+    if (needle.empty()) return true;
+    return LowerW(hay).find(LowerW(needle)) != std::wstring::npos;
+}
+
+static void FavUpdateCount() {
+    if (!s_fav || !s_fav->lblCount) return;
+    const size_t favCount = s_fav->working.ResolveIndices(g.presets).size();
+    wchar_t buf[128];
+    swprintf(buf, 128, L"Favorites: %u  (%u of %u shown)",
+             (unsigned)favCount, (unsigned)s_fav->shownIndices.size(), (unsigned)g.presets.size());
+    SetWindowTextW(s_fav->lblCount, buf);
+}
+
+static void FavRefreshList() {
+    if (!s_fav || !s_fav->list) return;
+    s_fav->refreshing = true;
+    SendMessageW(s_fav->list, WM_SETREDRAW, FALSE, 0);
+
+    wchar_t fbuf[256] = L"";
+    if (s_fav->edFilter) GetWindowTextW(s_fav->edFilter, fbuf, 256);
+    std::wstring query = fbuf;
+
+    ListView_DeleteAllItems(s_fav->list);
+    s_fav->shownIndices.clear();
+    for (size_t i = 0; i < g.presets.size(); i++) {
+        const PresetEntry& e = g.presets[i];
+        if (ContainsICase(e.label, query) || ContainsICase(e.category, query))
+            s_fav->shownIndices.push_back(i);
+    }
+    std::sort(s_fav->shownIndices.begin(), s_fav->shownIndices.end(), [&](size_t a, size_t b) {
+        const int cl = _wcsicmp(g.presets[a].label.c_str(), g.presets[b].label.c_str());
+        if (cl != 0) return cl < 0;
+        const int cc = _wcsicmp(g.presets[a].category.c_str(), g.presets[b].category.c_str());
+        if (cc != 0) return cc < 0;
+        return a < b;
+    });
+
+    for (size_t row = 0; row < s_fav->shownIndices.size(); row++) {
+        const PresetEntry& e = g.presets[s_fav->shownIndices[row]];
+        LVITEMW lv; memset(&lv, 0, sizeof lv);
+        lv.mask = LVIF_TEXT;
+        lv.iItem = (int)row;
+        lv.pszText = (LPWSTR)e.label.c_str();
+        SendMessageW(s_fav->list, LVM_INSERTITEMW, 0, (LPARAM)&lv);
+        ListView_SetItemText(s_fav->list, (int)row, 1, (LPWSTR)e.category.c_str());
+        const bool fav = s_fav->working.IsFavorite(MakePresetKey(e.category, e.label));
+        ListView_SetCheckState(s_fav->list, (int)row, fav ? TRUE : FALSE);
+    }
+
+    SendMessageW(s_fav->list, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(s_fav->list, NULL, TRUE);
+    FavUpdateCount();
+    s_fav->refreshing = false;
+}
+
+static LRESULT CALLBACK FavDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        auto mk = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id, int x, int y, int w, int h, DWORD ex = 0) {
+            HWND c = CreateWindowExW(ex, cls, text, WS_CHILD | WS_VISIBLE | style, x, y, w, h, hwnd, (HMENU)(INT_PTR)id, GetModuleHandleW(NULL), NULL);
+            SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
+            return c;
+        };
+        mk(L"STATIC", L"Filter:", SS_LEFT, 0, 14, 15, 44, 18);
+        s_fav->edFilter = mk(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, IDC_FAV_FILTER, 60, 12, 486, 22, WS_EX_CLIENTEDGE);
+        s_fav->list = mk(WC_LISTVIEWW, L"", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP, IDC_FAV_LIST, 14, 44, 532, 330, WS_EX_CLIENTEDGE);
+        ListView_SetExtendedListViewStyle(s_fav->list, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
+        {
+            const wchar_t* cn[2] = { L"Preset", L"Category" };
+            int cw[2] = { 318, 190 };
+            for (int i = 0; i < 2; i++) {
+                LVCOLUMNW c; memset(&c, 0, sizeof c);
+                c.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
+                c.fmt = LVCFMT_LEFT;
+                c.pszText = (LPWSTR)cn[i];
+                c.cx = cw[i];
+                SendMessageW(s_fav->list, LVM_INSERTCOLUMNW, (WPARAM)i, (LPARAM)&c);
+            }
+        }
+        mk(L"BUTTON", L"Clear all", BS_PUSHBUTTON | WS_TABSTOP, IDC_FAV_CLEAR, 14, 386, 96, 28);
+        s_fav->lblCount = mk(L"STATIC", L"", SS_LEFT, IDC_FAV_COUNT, 118, 391, 242, 18);
+        mk(L"BUTTON", L"OK", BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK, 370, 386, 84, 28);
+        mk(L"BUTTON", L"Cancel", BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL, 462, 386, 84, 28);
+        FavRefreshList();
+        return 0;
+    }
+    case WM_COMMAND: {
+        const int id = LOWORD(wp), code = HIWORD(wp);
+        if (id == IDC_FAV_FILTER && code == EN_CHANGE) {
+            if (s_fav && !s_fav->refreshing) FavRefreshList();
+        } else if (id == IDC_FAV_CLEAR) {
+            if (s_fav) {
+                s_fav->working.Clear();
+                FavRefreshList();
+            }
+        } else if (id == IDOK) {
+            if (s_fav) s_fav->ok = true;
+            DestroyWindow(hwnd);
+        } else if (id == IDCANCEL) {
+            DestroyWindow(hwnd);
+        }
+        return 0;
+    }
+    case WM_NOTIFY: {
+        NMHDR* nh = (NMHDR*)lp;
+        if (s_fav && !s_fav->refreshing && nh->hwndFrom == s_fav->list && nh->code == LVN_ITEMCHANGED) {
+            NMLISTVIEW* nm = (NMLISTVIEW*)lp;
+            if ((nm->uChanged & LVIF_STATE) && ((nm->uNewState ^ nm->uOldState) & LVIS_STATEIMAGEMASK)) {
+                const int idx = nm->iItem;
+                if (idx >= 0 && idx < (int)s_fav->shownIndices.size()) {
+                    const bool checked = (((nm->uNewState & LVIS_STATEIMAGEMASK) >> 12) == 2);
+                    const PresetEntry& e = g.presets[s_fav->shownIndices[(size_t)idx]];
+                    const std::wstring key = MakePresetKey(e.category, e.label);
+                    if (checked) s_fav->working.Add(key);
+                    else s_fav->working.Remove(key);
+                    FavUpdateCount();
+                }
+            }
+        }
+        return 0;
+    }
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE) { DestroyWindow(hwnd); return 0; }
+        if (wp == VK_RETURN && s_fav && GetFocus() != s_fav->edFilter) {
+            s_fav->ok = true;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void ShowManageFavoritesDialog() {
     ScanPresets();
-    HMENU m = CreatePopupMenu();
-    std::vector<std::wstring> cats; std::vector<HMENU> subs;
-    for (size_t i = 0; i < g.presets.size(); i++) {                  // one sub-menu per category, in the order they appear
-        size_t c = 0;
-        while (c < cats.size() && cats[c] != g.presets[i].category) c++;
-        if (c == cats.size()) { cats.push_back(g.presets[i].category); subs.push_back(CreatePopupMenu()); }
-        AppendMenuW(subs[c], MF_STRING, (UINT_PTR)(ID_PRESETMENU0 + i), MenuText(g.presets[i].label).c_str());
+    FavDlgState st;
+    st.working = g.favorites;
+    s_fav = &st;
+
+    const int cw = 560, ch = 430;
+    const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    RECT r = { 0, 0, cw, ch };
+    AdjustWindowRectEx(&r, style, FALSE, WS_EX_DLGMODALFRAME);
+    HWND owner = g.dlg.hwnd ? g.dlg.hwnd : g.hwnd;
+    RECT mr = {};
+    GetWindowRect(owner, &mr);
+    const int w = (int)(r.right - r.left), h = (int)(r.bottom - r.top);
+    int x = (int)mr.left + ((int)(mr.right - mr.left) - w) / 2;
+    int y = (int)mr.top + ((int)(mr.bottom - mr.top) - h) / 2;
+    HMONITOR mon = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi; memset(&mi, 0, sizeof mi); mi.cbSize = sizeof mi;
+    RECT wa = {};
+    if (GetMonitorInfoW(mon, &mi)) wa = mi.rcWork; else SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    x = std::max((int)wa.left, std::min(x, (int)wa.right - w));
+    y = std::max((int)wa.top, std::min(y, (int)wa.bottom - h));
+
+    const bool disableMain = (g.hwnd && owner != g.hwnd);
+    EnableWindow(owner, FALSE);
+    if (disableMain) EnableWindow(g.hwnd, FALSE);
+
+    HWND a = CreateWindowExW(WS_EX_DLGMODALFRAME, FAV_CLASS, L"Manage Favorites", style,
+                             x, y, w, h, owner, NULL, GetModuleHandleW(NULL), NULL);
+    if (a) {
+        ShowWindow(a, SW_SHOW);
+        UpdateWindow(a);
+        if (st.edFilter) SetFocus(st.edFilter);
+        MSG m = {};
+        while (IsWindow(a) && GetMessage(&m, NULL, 0, 0) > 0) {
+            if (m.message == WM_KEYDOWN && m.wParam == VK_ESCAPE) {
+                DestroyWindow(a);
+                continue;
+            }
+            if (m.message == WM_KEYDOWN && m.wParam == VK_RETURN && GetFocus() == st.edFilter) {
+                if (st.list) SetFocus(st.list);
+                continue;
+            }
+            if (!IsDialogMessage(a, &m)) { TranslateMessage(&m); DispatchMessage(&m); }
+        }
     }
-    // ready-made ADSR envelopes, listed by name; they are added to the chain
-    HMENU adsr = CreatePopupMenu();
-    std::vector<std::pair<std::wstring, int> > styles;
-    for (int i = 0; i < mc::AdsrStyleCount(); i++) styles.push_back({ mc::GetAdsrStyle(i).name, i });
-    std::sort(styles.begin(), styles.end(), [](const std::pair<std::wstring, int>& a, const std::pair<std::wstring, int>& b) {
-        return _wcsicmp(a.first.c_str(), b.first.c_str()) < 0; });
-    for (const auto& st : styles) AppendMenuW(adsr, MF_STRING, (UINT_PTR)(ID_ADSR0 + st.second), MenuText(st.first).c_str());
-    cats.push_back(L"ADSR envelope styles (added to the chain)"); subs.push_back(adsr);
-    // 3. the families themselves in alphabetical order
-    std::vector<size_t> ord;
-    for (size_t c = 0; c < cats.size(); c++) ord.push_back(c);
-    std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return _wcsicmp(cats[a].c_str(), cats[b].c_str()) < 0; });
-    for (size_t c : ord) {
-        const std::wstring title = cats[c] == L"Tuning" ? L"Tuning (added to the chain)" : cats[c];
-        AppendMenuW(m, MF_POPUP, (UINT_PTR)subs[c], MenuText(title).c_str());
+
+    if (disableMain) EnableWindow(g.hwnd, TRUE);
+    EnableWindow(owner, TRUE);
+    SetForegroundWindow(owner);
+    s_fav = NULL;
+
+    if (st.ok) {
+        g.favorites = std::move(st.working);
+        RubatoSettings::SaveFavorites(g.favorites, RubatoSettings::ResolveIniPath());
+        SetStatus(L"Favorites updated (%u preset(s)).", (unsigned)g.favorites.ResolveIndices(g.presets).size());
     }
-    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m, MF_STRING, ID_PRESET_LEARN, L"Learn preset from human MIDI...");
-    AppendMenuW(m, MF_STRING, ID_PRESET_BROWSE, L"Open preset file...");
+}
+
+static void DlgPresets() {
+    Chain* c = DlgChain();
+    if (!c) { SetStatus(L"Select a track first."); return; }
+    ScanPresets();
+
+    std::wstring curPreset;
+    bool curEdited = false;
+    PresetsMenuOptions opts;
+    if (PresetInfo(*c, curPreset, curEdited) == 2) opts.currentPresetLabel = curPreset;
+    opts.includeAdsrSubmenu = true;
+    for (int i = 0; i < mc::AdsrStyleCount(); i++)
+        opts.adsrStyles.push_back({ i, mc::GetAdsrStyle(i).name });
+    opts.idAdsr0 = ID_ADSR0;
+    opts.idPresetMenu0 = ID_PRESETMENU0;
+    opts.idPresetLearn = ID_PRESET_LEARN;
+    opts.idPresetBrowse = ID_PRESET_BROWSE;
+    opts.includeLearnAndBrowse = true;
+
+    PresetsMenuMap map;
+    HMENU m = BuildPresetsPopupMenu(g.presets, g.favorites, map, opts);
+    if (!m) return;
     RECT r = {}; GetWindowRect(g.dlg.tb, &r);
     int cmd = (int)TrackPopupMenu(m, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, r.left + 4, r.bottom, 0, g.dlg.hwnd, NULL);
     DestroyMenu(m);                                                   // also destroys the sub-menus
+
+    auto applyEntry = [](const PresetEntry& e) {
+        if (!e.user && (e.category == L"Tuning" || e.category == L"Synth compatibility")) DlgAddTuning(e.items, e.label);
+        else ApplyPresetItems(e.items, e.label);
+    };
+
     if (cmd >= ID_ADSR0 && cmd < ID_ADSR0 + mc::AdsrStyleCount()) DlgAddAdsrStyle(cmd - ID_ADSR0);
     else if (cmd == ID_PRESET_LEARN) { DlgLearnFromMidi(); }
     else if (cmd == ID_PRESET_BROWSE) {
@@ -3460,10 +4145,28 @@ static void DlgPresets() {
             MessageBoxW(g.dlg.hwnd, L"This is not a valid Rubato preset file.", APP_TITLE, MB_ICONERROR); return;
         }
         ApplyPresetItems(items, name.empty() ? FileStem(buf) : name);
-    } else if (cmd >= ID_PRESETMENU0 && cmd < ID_PRESETMENU0 + (int)g.presets.size()) {
-        const PresetEntry e = g.presets[(size_t)(cmd - ID_PRESETMENU0)];
-        if (!e.user && e.category == L"Tuning") DlgAddTuning(e.items, e.label);
-        else ApplyPresetItems(e.items, e.label);
+    } else if (cmd == ID_FAV_MANAGE) {
+        ShowManageFavoritesDialog();
+    } else if (cmd == ID_FAV_TOGGLE_CUR) {
+        if (!map.currentPresetKey.empty()) {
+            const bool added = g.favorites.Toggle(map.currentPresetKey);
+            RubatoSettings::SaveFavorites(g.favorites, RubatoSettings::ResolveIniPath());
+            SetStatus(added ? L"Added \"%ls\" to Favorites." : L"Removed \"%ls\" from Favorites.", curPreset.c_str());
+        }
+    } else if (map.ResolveFavCommand(cmd) >= 0) {
+        applyEntry(g.presets[(size_t)map.ResolveFavCommand(cmd)]);
+    } else if (map.ResolveCategoryPresetCommand(cmd) >= 0) {
+        applyEntry(g.presets[(size_t)map.ResolveCategoryPresetCommand(cmd)]);
+    } else if (map.ResolveAddCommand(cmd) >= 0) {
+        const PresetEntry& e = g.presets[(size_t)map.ResolveAddCommand(cmd)];
+        g.favorites.Add(MakePresetKey(e.category, e.label));
+        RubatoSettings::SaveFavorites(g.favorites, RubatoSettings::ResolveIniPath());
+        SetStatus(L"Added \"%ls\" to Favorites.", e.label.c_str());
+    } else if (map.ResolveRemCommand(cmd) >= 0) {
+        const PresetEntry& e = g.presets[(size_t)map.ResolveRemCommand(cmd)];
+        g.favorites.Remove(MakePresetKey(e.category, e.label));
+        RubatoSettings::SaveFavorites(g.favorites, RubatoSettings::ResolveIniPath());
+        SetStatus(L"Removed \"%ls\" from Favorites.", e.label.c_str());
     }
 }
 
@@ -3508,7 +4211,7 @@ static void DlgHelp() {
         L"Insert: add an effect after the selected one.   Delete: remove it.   Up / Down: change the order.\r\n"
         L"Apply Track FXs: bake this track's chain into the song data (Undo available). The toolbar button \"Apply all FXs\" does it for every track.\r\n"
         L"Keyboard: Insert = insert an effect, Delete = delete the selected effect (not while you are typing in a parameter box), Tab / Shift+Tab = next / previous box or button, Esc = close.\r\n"
-        L"The dialog turns see-through while the mouse is outside it and opaque again when the mouse returns.\r\n\r\n"
+        L"The dialog is see-through while the Transparent box is checked and opaque when it is unchecked.\r\n\r\n"
         L"Everything before that is a non-destructive preview: the coloured graphs, playback and Save As already use it.\r\n"
         L"\"New variation\" draws a different random result for effects that use random numbers.",
         L"MFX Chain - help", MB_OK | MB_ICONINFORMATION);
@@ -3652,6 +4355,10 @@ static LRESULT CALLBACK DlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             d.ed[k]  = DMk(hwnd, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, IDC_PARAM0 + k, WS_EX_CLIENTEDGE);
         }
         d.lblSeed = DMk(hwnd, L"STATIC", L"", SS_LEFT | SS_NOTIFY, 0);
+        for (int k = 0; k < 2; k++) {
+            d.cmb[k] = DMk(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, IDC_CCCMB0 + k);
+            CcFillCombo(d.cmb[k]); ShowWindow(d.cmb[k], SW_HIDE);
+        }
         d.rbAll   = DMk(hwnd, L"BUTTON", L"All", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, IDC_ALL);
         d.rbExc   = DMk(hwnd, L"BUTTON", L"Exclude", BS_AUTORADIOBUTTON, IDC_EXC);
         d.rbUse   = DMk(hwnd, L"BUTTON", L"Use", BS_AUTORADIOBUTTON, IDC_USEM);
@@ -3692,7 +4399,8 @@ static LRESULT CALLBACK DlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         d.bypassBtn = DMk(hwnd, L"BUTTON", L"Turn bypass off", BS_PUSHBUTTON | WS_TABSTOP, IDC_BYPASSOFF);
         d.close   = DMk(hwnd, L"BUTTON", L"Close", BS_PUSHBUTTON | WS_TABSTOP, IDC_CLOSE);   // last: the Tab key visits the controls in creation order
         d.tip = MakeTip(hwnd);
-        for (int k = 0; k < mc::FX_MAXP; k++) { AddTip(d.tip, hwnd, d.lbl[k], NULL); AddTip(d.tip, hwnd, d.ed[k], NULL); }   // text = hint of the parameter
+        for (int k = 0; k < mc::FX_MAXP; k++) { AddTip(d.tip, hwnd, d.lbl[k], NULL); AddTip(d.tip, hwnd, d.ed[k], NULL); }
+        for (int k = 0; k < 2; k++) AddTip(d.tip, hwnd, d.cmb[k], NULL);   // text = hint of the parameter
         AddTip(d.tip, hwnd, d.lblSeed, L"The seed this effect is using. Type this number into the Seed box to get the same variation again at any time.");
         AddTip(d.tip, hwnd, d.list, L"The effects of this track, applied from top to bottom. Mute: click the cell to bypass an effect. All / Exclude / Use: click a cell to choose which bars the effect works on.");
         AddTip(d.tip, hwnd, d.insert, L"Insert an effect after the selected one (Insert key).");
@@ -3717,8 +4425,8 @@ static LRESULT CALLBACK DlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         AddTip(d.tip, hwnd, d.zdel, L"Remove the selected section and its effects.");
         AddTip(d.tip, hwnd, d.edInt, L"Master Intensity % macro for this track (0-200%). Scales the depth of all expressive effects in the chain without changing individual parameters.");
         AddTip(d.tip, hwnd, d.spinInt, L"Master Intensity % macro for this track (0-200%).");
-        AddTip(d.tip, hwnd, d.transp, L"On: the window turns see-through while the mouse is outside it. Off: the window always stays opaque.");
-        d.alpha = 255; SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        AddTip(d.tip, hwnd, d.transp, L"Checked: the window is see-through, wherever the mouse is. Unchecked: the window is opaque.");
+        d.alpha = d.transparent ? DLG_ALPHA_SEE_THROUGH : 255; SetLayeredWindowAttributes(hwnd, 0, d.alpha, LWA_ALPHA);
         SetTimer(hwnd, 1, 120, NULL);                                               // see-through while the mouse is elsewhere
         RECT rc = {}; GetClientRect(hwnd, &rc);
         DlgLayout(rc.right, rc.bottom);
@@ -3732,6 +4440,23 @@ static LRESULT CALLBACK DlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_COMMAND: {
         int id = LOWORD(wp), code = HIWORD(wp);
+        if (id >= IDC_CCCMB0 && id < IDC_CCCMB0 + 2) {                       // CC Remapper: Source / Destination
+            const int k = id - IDC_CCCMB0;
+            if (code == CBN_SETFOCUS) { g.dlg.focusParam = k; DlgUpdateDesc(); }
+            else if (code == CBN_SELCHANGE && !g.dlg.refreshing) {
+                ChainItem* it = DlgItem();
+                const int sel = (int)SendMessageW(d.cmb[k], CB_GETCURSEL, 0, 0);
+                if (it && it->type == mc::FX_CCREMAP && sel >= 0) {
+                    PushUndo();
+                    const int v = (int)SendMessageW(d.cmb[k], CB_GETITEMDATA, (WPARAM)sel, 0);
+                    g.dlg.refreshing = true; SetEditNumber(d.ed[k], v); g.dlg.refreshing = false;   // keeps the hidden number box in step
+                    it->p[k] = (double)v;
+                    OnChainChanged(g.dlg.track);
+                    DlgUpdateDesc();
+                }
+            }
+            return 0;
+        }
         if (id >= IDC_PARAM0 && id < IDC_PARAM0 + mc::FX_MAXP) {
             if (code == EN_SETFOCUS) { g.dlg.focusParam = id - IDC_PARAM0; DlgUpdateDesc(); }
             else if (code == EN_CHANGE) DlgParamEdited();
@@ -3774,6 +4499,7 @@ static LRESULT CALLBACK DlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (code == EN_CHANGE) {
                     double v = 0.0;
                     if (EditNumber(d.edInt, v)) {
+                        PushUndoCoalesced(300 + d.track);
                         g.trkIntensity[(size_t)d.track] = std::max(0.0, std::min(200.0, v));
                         OnChainChanged(d.track);
                         DlgUpdateDesc();
@@ -3789,7 +4515,7 @@ static LRESULT CALLBACK DlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (code == BN_CLICKED) {
                 d.transparent = SendMessageW(d.transp, BM_GETCHECK, 0, 0) == BST_CHECKED;
                 SaveDlgTransparent(d.transparent);
-                if (!d.transparent) { d.alpha = 255; SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA); }
+                d.alpha = d.transparent ? DLG_ALPHA_SEE_THROUGH : 255; SetLayeredWindowAttributes(hwnd, 0, d.alpha, LWA_ALPHA);
             }
             break;
         case IDC_ALL: case IDC_EXC: case IDC_USEM: if (code == BN_CLICKED) DlgRangeEdited(); break;
@@ -3813,7 +4539,7 @@ static LRESULT CALLBACK DlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (it) {
                 const mc::FxDesc& fd = mc::GetFxDesc(it->type);
                 for (int k = 0; k < fd.np; k++)
-                    if (c == d.ed[k] || c == d.lbl[k]) { swprintf(buf, 699, L"%ls: %ls", fd.label[k], fd.phint[k]); buf[699] = 0; }
+                    if (c == d.ed[k] || c == d.lbl[k] || (k < 2 && c == d.cmb[k])) { swprintf(buf, 699, L"%ls: %ls", fd.label[k], fd.phint[k]); buf[699] = 0; }
             }
             ((NMTTDISPINFOW*)lp)->lpszText = buf;
             return 0;
@@ -3878,10 +4604,7 @@ static LRESULT CALLBACK DlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CLOSE: ShowWindow(hwnd, SW_HIDE); return 0;
     case WM_TIMER:
         if (wp == 1 && IsWindowVisible(hwnd)) {
-            POINT pt = {}; GetCursorPos(&pt);
-            RECT wr = {}; GetWindowRect(hwnd, &wr);
-            const bool over = PtInRect(&wr, pt) || GetCapture() != NULL;
-            const BYTE want = (!d.transparent || over) ? 255 : 140;
+            const BYTE want = d.transparent ? DLG_ALPHA_SEE_THROUGH : 255;
             if (want != d.alpha) { d.alpha = want; SetLayeredWindowAttributes(hwnd, 0, d.alpha, LWA_ALPHA); }
         }
         return 0;
@@ -3918,7 +4641,7 @@ static void OpenChainDialog() {
     }
     if (!g.dlg.hwnd) return;
     const bool wasShown = IsWindowVisible(g.dlg.hwnd) != 0;
-    if (!wasShown) { CenterOnMain(g.dlg.hwnd); g.dlg.alpha = 255; SetLayeredWindowAttributes(g.dlg.hwnd, 0, 255, LWA_ALPHA); }                       // opens in the middle of the main window
+    if (!wasShown) { CenterOnMain(g.dlg.hwnd); g.dlg.alpha = g.dlg.transparent ? DLG_ALPHA_SEE_THROUGH : 255; SetLayeredWindowAttributes(g.dlg.hwnd, 0, g.dlg.alpha, LWA_ALPHA); }                       // opens in the middle of the main window
     ShowWindow(g.dlg.hwnd, SW_SHOW);
     SetForegroundWindow(g.dlg.hwnd);
     SyncDialog();
@@ -3945,11 +4668,16 @@ static void Layout() {
     MoveWindow(g.hBtnPlay, 42, y, 40, 26, TRUE);
     MoveWindow(g.hBtnStop, 86, y, 40, 26, TRUE);
     MoveWindow(g.hLoop, 134, y, 56, 26, TRUE);
-    MoveWindow(g.hLblDev, 214, y + 5, 60, 18, TRUE);
-    MoveWindow(g.hDev, 276, y + 1, 300, 240, TRUE);
+    MoveWindow(g.hBtnPanic, 198, y, 58, 26, TRUE);
+    MoveWindow(g.hLblDev, 276, y + 5, 60, 18, TRUE);
+    MoveWindow(g.hDev, 338, y + 1, 300, 240, TRUE);
 
     const int arrTop = TBH + ROWB + 2;
-    MoveWindow(g.hArr, 0, arrTop, W, std::max(10, H - arrTop - BOT - STH), TRUE);
+    const int insH = RubatoInspector::DesiredHeight();
+    const int arrH = std::max(10, H - arrTop - insH - BOT - STH);
+    MoveWindow(g.hArr, 0, arrTop, W, arrH, TRUE);
+    if (RubatoInspector::S().hwnd)
+        MoveWindow(RubatoInspector::S().hwnd, 0, arrTop + arrH, W, insH, TRUE);
 
     int by = H - STH - BOT + 2;                                // bottom toolbar
     for (int i = 0; i < LANE_COUNT; i++) MoveWindow(g.hLane[i], 6 + i * 74, by, 72, 26, TRUE);
@@ -3970,6 +4698,27 @@ static void Layout() {
 }
 
 static void DrawTransport(DRAWITEMSTRUCT* d) {
+    if (d->CtlID == ID_PANIC) {
+        const bool pushed = (d->itemState & ODS_SELECTED) != 0;
+        RECT rc = d->rcItem;
+        HBRUSH bg = CreateSolidBrush(pushed ? RGB(175, 36, 30) : RGB(212, 54, 46));
+        FillRect(d->hDC, &rc, bg);
+        DeleteObject(bg);
+        HPEN bp = CreatePen(PS_SOLID, 1, RGB(128, 24, 20));
+        HGDIOBJ op = SelectObject(d->hDC, bp);
+        HGDIOBJ ob = SelectObject(d->hDC, GetStockObject(NULL_BRUSH));
+        Rectangle(d->hDC, rc.left, rc.top, rc.right, rc.bottom);
+        SelectObject(d->hDC, ob);
+        SelectObject(d->hDC, op);
+        DeleteObject(bp);
+        SetBkMode(d->hDC, TRANSPARENT);
+        SetTextColor(d->hDC, RGB(255, 255, 255));
+        HGDIOBJ of = SelectObject(d->hDC, g.font ? g.font : GetStockObject(DEFAULT_GUI_FONT));
+        if (pushed) OffsetRect(&rc, 1, 1);
+        DrawTextW(d->hDC, L"PANIC", -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(d->hDC, of);
+        return;
+    }
     UINT st = DFCS_BUTTONPUSH | ((d->itemState & ODS_SELECTED) ? DFCS_PUSHED : 0);
     DrawFrameControl(d->hDC, &d->rcItem, DFC_BUTTON, st);
     int cx = (d->rcItem.left + d->rcItem.right) / 2, cy = (d->rcItem.top + d->rcItem.bottom) / 2;
@@ -4140,13 +4889,15 @@ static HMENU BuildMenu() {
     AppendMenuW(f, MF_STRING, ID_SAVE, L"&Save project\tCtrl+S");
     AppendMenuW(f, MF_STRING, ID_SAVEAS, L"Save project &as...");
     AppendMenuW(f, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(f, MF_STRING, ID_EXPORT, L"&Export MIDI file (format 0)...\tCtrl+Shift+S");
+    AppendMenuW(f, MF_STRING, ID_EXPORT, L"&Export MIDI file (format 0, one track)...\tCtrl+Shift+S");
+    AppendMenuW(f, MF_STRING, ID_EXPORT1, L"Export MIDI file (format &1, separate tracks)...");
     AppendMenuW(f, MF_SEPARATOR, 0, NULL);
     AppendMenuW(f, MF_STRING, ID_EXIT, L"E&xit");
     AppendMenuW(mb, MF_POPUP, (UINT_PTR)f, L"&File");
 
     HMENU e = CreatePopupMenu();
     AppendMenuW(e, MF_STRING, ID_UNDO, L"&Undo\tCtrl+Z");
+    AppendMenuW(e, MF_STRING, ID_REDO, L"&Redo\tCtrl+Y");
     AppendMenuW(e, MF_SEPARATOR, 0, NULL);
     AppendMenuW(e, MF_STRING, ID_MK_INSERT, L"Insert &marker at the start position...");
     AppendMenuW(mb, MF_POPUP, (UINT_PTR)e, L"&Edit");
@@ -4159,6 +4910,17 @@ static HMENU BuildMenu() {
     AppendMenuW(p, MF_STRING, ID_BYPASS, L"&Bypass all FX (A/B)");
     AppendMenuW(p, MF_STRING, ID_COMMITALL, L"Apply &all FXs to the song");
     AppendMenuW(mb, MF_POPUP, (UINT_PTR)p, L"&MIDI Process");
+
+    HMENU kg = CreatePopupMenu();
+    AppendMenuW(kg, MF_STRING, ID_KORG_ALLMK, L"Insert the &basic 5 section markers (4 bars apart)");
+    AppendMenuW(kg, MF_STRING, ID_KORG_ALLMK12, L"Insert &all 12 section markers (4 bars apart)");
+    HMENU kone = CreatePopupMenu();
+    for (int i = 0; i < KORG_MK_COUNT; i++) AppendMenuW(kone, MF_STRING, (UINT_PTR)(ID_KORG_MK0 + KORG_ORDER12[i]), KORG_MK_LABEL[KORG_ORDER12[i]]);
+    AppendMenuW(kg, MF_POPUP, (UINT_PTR)kone, L"Insert &one marker at the start position");
+    AppendMenuW(kg, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(kg, MF_STRING, ID_KORG_CHANNELS, L"Check / assign Korg &channels...");
+    AppendMenuW(kg, MF_STRING, ID_KORG_SEAMS, L"Check &loop seams at the markers...");
+    AppendMenuW(mb, MF_POPUP, (UINT_PTR)kg, L"&Korg Style");
 
     HMENU v = CreatePopupMenu();
     for (int i = 0; i < LANE_COUNT; i++) {
@@ -4178,6 +4940,8 @@ static HMENU BuildMenu() {
     AppendMenuW(pb, MF_STRING, ID_STOP, L"&Stop");
     AppendMenuW(pb, MF_STRING, ID_HOME, L"Go to &beginning");
     AppendMenuW(pb, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(pb, MF_STRING, ID_PANIC, L"P&ANIC (Reset MIDI)");
+    AppendMenuW(pb, MF_SEPARATOR, 0, NULL);
     AppendMenuW(pb, MF_STRING, ID_SELCLEAR, L"&Clear timeline selection");
     AppendMenuW(mb, MF_POPUP, (UINT_PTR)pb, L"&Playback");
 
@@ -4195,6 +4959,8 @@ static void OnCreate(HWND hwnd) {
                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
     g.brRed = CreateSolidBrush(RGB(214, 64, 52));
     LoadRecent();
+    RubatoSettings::LoadFavorites(g.favorites, RubatoSettings::ResolveIniPath());
+    RubatoSettings::LoadViewPrefs(g.viewPrefs, RubatoSettings::ResolveIniPath());
     g.hMenu = BuildMenu();
     SetMenu(hwnd, g.hMenu);
 
@@ -4216,12 +4982,97 @@ static void OnCreate(HWND hwnd) {
     g.hBtnHome = Mk(hwnd, L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, ID_HOME);
     g.hBtnPlay = Mk(hwnd, L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, ID_PLAY);
     g.hBtnStop = Mk(hwnd, L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, ID_STOP);
-    g.hLoop    = Mk(hwnd, L"BUTTON", L"Loop", BS_AUTOCHECKBOX | BS_PUSHLIKE | WS_TABSTOP, ID_LOOP);
+    g.hLoop     = Mk(hwnd, L"BUTTON", L"Loop", BS_AUTOCHECKBOX | BS_PUSHLIKE | WS_TABSTOP, ID_LOOP);
+    g.hBtnPanic = Mk(hwnd, L"BUTTON", L"PANIC", BS_OWNERDRAW | WS_TABSTOP, ID_PANIC);
     g.hLblDev  = Mk(hwnd, L"STATIC", L"MIDI out:", SS_LEFT, 0);
     g.hDev     = Mk(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, ID_DEV);
 
     g.hArr = CreateWindowExW(WS_EX_CLIENTEDGE, ARR_CLASS, L"", WS_CHILD | WS_VISIBLE | WS_HSCROLL | WS_VSCROLL | WS_CLIPSIBLINGS,
                              0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)ID_ARRANGE, GetModuleHandleW(NULL), NULL);
+    {
+        RubatoInspector::Host ih;
+        ih.hwndParent = hwnd;
+        ih.font = g.font;
+        ih.fontSmall = g.font;
+        ih.isLoaded = []() { return g.loaded; };
+        ih.selectedTrack = []() { return V.sel; };
+        ih.lpw = []() { return LPW; };
+        ih.scrollTick = []() { return V.scrollTick; };
+        ih.pxPerBeat = []() { return V.pxPerBeat; };
+        ih.ppq = []() { return V.ppq; };
+        ih.tsNum = []() { return V.tsNum; };
+        ih.tsDen = []() { return V.tsDen; };
+        ih.bendRange = []() { return g.bendRange; };
+        ih.bendScale = [](int i) { return (i >= 0 && i < (int)TV.size()) ? TV[(size_t)i].bendScale : 200.0; };
+        ih.songEndTick = []() { return V.lenTicks; };
+        ih.trackIntensity = [](int i) { return (i >= 0 && i < (int)g.trkIntensity.size()) ? g.trkIntensity[(size_t)i] : 100.0; };
+        ih.curCurve = [](int i, int l) -> const RubatoInspector::CurvePts* {
+            return (i >= 0 && i < (int)TV.size() && l >= 0 && l < LANE_COUNT) ? &TV[(size_t)i].cur[l] : nullptr;
+        };
+        ih.ghostCurve = [](int i, int l) -> const RubatoInspector::CurvePts* {
+            return (V.ghostTrack == i && l >= 0 && l < LANE_COUNT) ? &V.ghost[l] : nullptr;
+        };
+        ih.overrides = [](int i) -> mc::TrackOverrides* {
+            return (i >= 0 && i < (int)g.overrides.size()) ? &g.overrides[(size_t)i] : nullptr;
+        };
+        ih.onPushUndo = []() { PushUndo(); };
+        ih.onPointsChanged = [](int i) {
+            if (i < 0 || i >= (int)g.base.tracks.size()) return;
+            RecomputeTrack(i);
+            UpdateTrackView(i);
+            if (i == V.sel) UpdateGhost();
+            g.dirty = true;
+            UpdateTitle();
+            InvalidateRect(g.hArr, NULL, FALSE);
+            if (g.player.IsPlaying()) SetTimer(g.hwnd, 2, 150, NULL);
+        };
+        ih.onLayoutChanged = []() { Layout(); };
+        ih.onPrefsChanged = []() {
+            auto& st = RubatoInspector::S();
+            g.viewPrefs.inspectorOpen = st.open;
+            g.viewPrefs.inspectorHeight = st.savedH;
+            g.viewPrefs.inspectorLane = st.lane;
+            g.viewPrefs.inspectorDiff = st.showDiff;
+            RubatoSettings::SaveViewPrefs(g.viewPrefs, RubatoSettings::ResolveIniPath());
+        };
+        ih.onStatus = [](const wchar_t* s) { SetStatus(L"%ls", s); };
+        ih.isBypassed = [](int i) { return TrackBypassed(i); };
+        ih.onZoom = [](double factor) {
+            V.pxPerBeat = std::max(4.0, std::min(600.0, V.pxPerBeat * factor));
+            UpdateArrangeScroll();
+            InvalidateRect(g.hArr, NULL, FALSE);
+            RubatoInspector::Invalidate();
+        };
+        ih.onScrollTime = [](double notches) {
+            if (!g.hArr) return;
+            RECT rc = {}; GetClientRect(g.hArr, &rc);
+            const double vis = std::max(1.0, (rc.right - LPW) / PPT());
+            ScrollTimeBy(notches * vis / 6.0);
+            UpdateArrangeScroll();
+            InvalidateRect(g.hArr, NULL, FALSE);
+            RubatoInspector::Invalidate();
+        };
+        ih.isPlaying = []() { return V.playing; };
+        ih.playTick = []() { return V.playTick; };
+        ih.startTick = []() { return V.startTick; };
+        ih.onSelectTick = [](uint32_t tk) {
+            V.startTick = std::min<uint32_t>(tk, V.lenTicks);
+            if (g.hArr) InvalidateRect(g.hArr, NULL, FALSE);
+            RubatoInspector::Invalidate();
+        };
+        ih.trackNotes = [](int i, int& outMinK, int& outMaxK) -> const std::vector<mc::Note>* {
+            if (i < 0 || i >= (int)TV.size()) return nullptr;
+            outMinK = TV[(size_t)i].minKey;
+            outMaxK = TV[(size_t)i].maxKey;
+            return &TV[(size_t)i].notes;
+        };
+        auto& st = RubatoInspector::S();
+        st.open = g.viewPrefs.inspectorOpen;
+        st.savedH = g.viewPrefs.inspectorHeight;
+        st.lane = g.viewPrefs.inspectorLane;
+        st.showDiff = g.viewPrefs.inspectorDiff;
+        RubatoInspector::Create(GetModuleHandleW(NULL), ih);
+    }
 
     // bottom toolbar: graph toggles etc.
     for (int i = 0; i < LANE_COUNT; i++) {
@@ -4254,6 +5105,8 @@ static void OnCreate(HWND hwnd) {
         }
     }
     SendMessageW(g.hDev, CB_SETCURSEL, 0, 0);
+    // Reset MIDI controllers at every program start so a definite neutral state exists.
+    Player::PanicResetDevice(SelectedMidiOutDev());
     // tool tips of the controls (the toolbars, the timeline and the chain dialog have their own)
     {
         HWND tip = MakeTip(hwnd);
@@ -4261,6 +5114,7 @@ static void OnCreate(HWND hwnd) {
         AddTip(tip, hwnd, g.hBtnPlay, L"Play from the start marker, or the selected part. The space bar also plays and stops.");
         AddTip(tip, hwnd, g.hBtnStop, L"Stop playback.");
         AddTip(tip, hwnd, g.hLoop, L"Repeat the selected part (or the whole song). Switch it off while playing and the music continues to the end of the song.");
+        AddTip(tip, hwnd, g.hBtnPanic, L"PANIC: stop playback and reset all MIDI notes and controllers on all 16 channels.");
         AddTip(tip, hwnd, g.hDev, L"MIDI output device used for playback.");
         static const wchar_t* const laneTip[LANE_COUNT] = {
             L"Show or hide the pitch-bend graph (orange). Its scale adapts to the largest bend.",
@@ -4461,7 +5315,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         MINMAXINFO* mm = (MINMAXINFO*)lp; mm->ptMinTrackSize.x = 980; mm->ptMinTrackSize.y = 560; return 0;
     }
     case WM_DRAWITEM:
-        if (wp == ID_PLAY || wp == ID_STOP || wp == ID_HOME) { DrawTransport((DRAWITEMSTRUCT*)lp); return TRUE; }
+        if (wp == ID_PLAY || wp == ID_STOP || wp == ID_HOME || wp == ID_PANIC) { DrawTransport((DRAWITEMSTRUCT*)lp); return TRUE; }
         if (wp == ID_GHOST || (wp >= ID_LANE0 && wp < ID_LANE0 + LANE_COUNT)) { DrawLedButton((DRAWITEMSTRUCT*)lp); return TRUE; }
         break;
     case WM_CTLCOLORSTATIC:
@@ -4483,16 +5337,23 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (i < g.recent.size()) { const std::wstring path = g.recent[i]; if (ConfirmDiscard()) OpenAny(path); }
             return 0;
         }
+        if (id >= ID_KORG_MK0 && id < ID_KORG_MK0 + KORG_MK_COUNT) { KorgInsertMarkers(id - ID_KORG_MK0); return 0; }
         switch (id) {
         case ID_OPEN: DoOpen(false); break;
         case ID_OPENPROJ: DoOpen(true); break;
         case ID_SAVE: SaveProject(false); break;
         case ID_SAVEAS: SaveProject(true); break;
-        case ID_EXPORT: DoExport(); break;
+        case ID_EXPORT: DoExport(0); break;
+        case ID_EXPORT1: DoExport(1); break;
+        case ID_KORG_ALLMK: KorgInsertMarkers(-1); break;
+        case ID_KORG_ALLMK12: KorgInsertMarkers(-2); break;
+        case ID_KORG_CHANNELS: KorgChannels(); break;
+        case ID_KORG_SEAMS: KorgSeamCheck(); break;
         case ID_MK_INSERT: MarkerInsertAt(V.startTick); break;
         case ID_RECENT_CLEAR: g.recent.clear(); SaveRecent(); RebuildRecentMenu(); break;
         case ID_EXIT: SendMessageW(hwnd, WM_CLOSE, 0, 0); break;
         case ID_UNDO: DoUndo(); break;
+        case ID_REDO: DoRedo(); break;
         case ID_COMMITALL: DoCommit(-1); break;
         case ID_BYPASS: SetBypass(!g.bypassAll); break;
         case ID_CHAIN: OpenChainDialog(); break;
@@ -4511,6 +5372,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case ID_PLAY: DoPlayAt(V.startTick); break;
         case ID_STOP: DoStop(); break;
+        case ID_PANIC: DoPanic(); break;
         case ID_HOME:
             V.startTick = 0; V.scrollTick = 0;
             UpdateArrangeScroll(); InvalidateRect(g.hArr, NULL, FALSE);
@@ -4552,6 +5414,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 V.playing = true;
                 EnsureVisible(V.playTick);
                 InvalidateRect(g.hArr, NULL, FALSE);
+                RubatoInspector::Invalidate();
             } else if (V.playing) {
                 StopUI();
             }
@@ -4582,6 +5445,17 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE, _In_ LPSTR, _In_ int nShow) {
+    HANDLE hSingleMutex = CreateMutexW(NULL, TRUE, L"Local\\RubatoSingleInstanceMutex");
+    if (hSingleMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND hExisting = FindWindowW(MAIN_CLASS, NULL);
+        if (hExisting) {
+            if (IsIconic(hExisting)) ShowWindow(hExisting, SW_RESTORE);
+            HWND hPopup = GetLastActivePopup(hExisting);
+            SetForegroundWindow(hPopup ? hPopup : hExisting);
+        }
+        CloseHandle(hSingleMutex);
+        return 0;
+    }
     (void)CoInitialize(NULL);                                       // (OleLoadPicture of the splash picture)
     HWND hSplash = ShowSplash(hInst);                         // shown at once, while the rest starts up
     const ULONGLONG splashUntil = GetTickCount64() + 2500;    // minimum display time
@@ -4621,6 +5495,12 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE, _In_ LPSTR, _In_ in
     wc.lpfnWndProc = LearnDlgProc; wc.lpszClassName = LEARN_CLASS;
     if (!RegisterClassExW(&wc)) return 1;
 
+    wc.lpfnWndProc = FavDlgProc; wc.lpszClassName = FAV_CLASS;
+    if (!RegisterClassExW(&wc)) return 1;
+
+    wc.lpfnWndProc = ReportProc; wc.lpszClassName = REPORT_CLASS;
+    if (!RegisterClassExW(&wc)) return 1;
+
     wc.lpfnWndProc = MainProc; wc.lpszClassName = MAIN_CLASS;
     if (!RegisterClassExW(&wc)) return 1;
 
@@ -4634,10 +5514,10 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE, _In_ LPSTR, _In_ in
     ShowWindow(hwnd, nShow);
     UpdateWindow(hwnd);
 
-    ACCEL acc[5] = { { FVIRTKEY | FCONTROL, 'O', ID_OPEN }, { FVIRTKEY | FCONTROL, 'S', ID_SAVE },
+    ACCEL acc[6] = { { FVIRTKEY | FCONTROL, 'O', ID_OPEN }, { FVIRTKEY | FCONTROL, 'S', ID_SAVE },
                      { FVIRTKEY | FCONTROL | FSHIFT, 'S', ID_EXPORT },
-                     { FVIRTKEY | FCONTROL, 'Z', ID_UNDO }, { FVIRTKEY | FCONTROL, 'E', ID_CHAIN } };
-    HACCEL hAcc = CreateAcceleratorTable(acc, 5);
+                     { FVIRTKEY | FCONTROL, 'Z', ID_UNDO }, { FVIRTKEY | FCONTROL, 'Y', ID_REDO }, { FVIRTKEY | FCONTROL, 'E', ID_CHAIN } };
+    HACCEL hAcc = CreateAcceleratorTable(acc, 6);
 
     int argc = 0; LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv) { if (argc > 1) OpenAny(argv[1]); LocalFree(argv); }
@@ -4681,6 +5561,32 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE, _In_ LPSTR, _In_ in
                 continue;
             }
         }
+        if (m.message == WM_KEYDOWN && RubatoInspector::S().open && g.loaded && IsWindowEnabled(hwnd)) {
+            const bool ctrl = (GetKeyState(VK_CONTROL) < 0);
+            const bool isCV = ctrl && (m.wParam == 'C' || m.wParam == 'c' || m.wParam == 'V' || m.wParam == 'v');
+            const bool isDel = (m.wParam == VK_DELETE);
+            if (isCV || isDel) {
+                HWND f = GetFocus();
+                const bool inChain = (g.dlg.hwnd && IsWindowVisible(g.dlg.hwnd) && f && (f == g.dlg.hwnd || IsChild(g.dlg.hwnd, f)));
+                const bool inMain = f && (f == hwnd || IsChild(hwnd, f));
+                wchar_t cn[32] = L""; if (f) GetClassNameW(f, cn, 32);
+                const bool inText = !_wcsicmp(cn, L"Edit") || !_wcsicmp(cn, L"RICHEDIT50W") || !_wcsicmp(cn, L"ComboBox") || !_wcsicmp(cn, L"ComboLBox");
+                if (inMain && !inChain && !inText) {
+                    if (ctrl && (m.wParam == 'C' || m.wParam == 'c')) {
+                        RubatoInspector::CopySelection(V.sel);
+                        continue;
+                    }
+                    if (ctrl && (m.wParam == 'V' || m.wParam == 'v')) {
+                        RubatoInspector::PasteAtTick(V.sel, V.startTick);
+                        continue;
+                    }
+                    if (isDel && f == RubatoInspector::S().hwnd) {
+                        RubatoInspector::DeleteSelectedPoints(V.sel);
+                        continue;
+                    }
+                }
+            }
+        }
         if (!TranslateAccelerator(hwnd, hAcc, &m)) {
             TranslateMessage(&m);
             DispatchMessage(&m);
@@ -4688,5 +5594,6 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE, _In_ LPSTR, _In_ in
     }
     DestroyAcceleratorTable(hAcc);
     CoUninitialize();
+    if (hSingleMutex) { ReleaseMutex(hSingleMutex); CloseHandle(hSingleMutex); }
     return (int)m.wParam;
 }

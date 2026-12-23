@@ -1,3 +1,18 @@
+// Copyright (C) 2026 O.Jagannatha Rao (JagiChan)
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+//
 // midi_fx.h - MIDI FX (effects) that transform a Track.  Platform independent.
 // (c) 2026, O.Jagannatha Rao (JagiChan)
 #pragma once
@@ -14,7 +29,7 @@ enum FxType {
     FX_TRANSPOSE = 0, FX_QUANTIZE, FX_HUMANIZE, FX_VELOCITY, FX_AUTOPHRASE,
     FX_HUMANCC, FX_BREATH, FX_STRUM, FX_ADSR,
     FX_RUBATO, FX_MELODICRUN, FX_ORNAMENT, FX_OPTIMIZE,
-    FX_DRUMGROOVE, FX_LEGATOPEDAL, FX_SHRUTI, FX_GESTURE,
+    FX_DRUMGROOVE, FX_LEGATOPEDAL, FX_SHRUTI, FX_GESTURE, FX_CCREMAP,
     FX_COUNT
 };
 
@@ -105,7 +120,7 @@ inline const FxDesc& GetFxDesc(int t) {
 
         { L"breath", L"Breath & Phrase Dynamics", 10, 8,
           { L"Breath depth %", L"Phrase arc %", L"Note pulse %", L"Turbulence %", L"Breath gap (ms)",
-            L"Gap dip %", L"Velocity arc (+/-)", L"Output 1-5", L"Seed (0=auto)", L"Depth floor %" },
+            L"Gap dip %", L"Velocity arc (+/-)", L"Output 1-6", L"Seed (0=auto)", L"Depth floor %" },
           { 70, 40, 70, 20, 76, 70, 20, 3, 0, 0 },
           L"Shapes the loudness or timbre the way a wind player or bow does. Every note gets a breath attack that relaxes and swells toward the next note; "
           L"every phrase rises and falls; and a breath is taken between phrases. Velocity arc applies the same phrase shape to note velocities. "
@@ -117,7 +132,7 @@ inline const FxDesc& GetFxDesc(int t) {
             L"The last note of every phrase is shortened so that this many milliseconds are left for the breath. 0 = keep note lengths.",
             L"How far the loudness drops during the breath gap (70 = down to about a third, as in the reference flute).",
             L"How much the note velocities follow the phrase arc: softer at the start and end, strongest in the middle. 0 = keep velocities.",
-            L"Target CC: 1 = Expression (CC11), 2 = Breath (CC2), 3 = Expr + Breath, 4 = Brightness (CC74), 5 = Volume (CC7).",
+            L"Target CC: 1 = Expression (CC11), 2 = Breath (CC2), 3 = Expr + Breath (merged), 4 = Brightness (CC74), 5 = Volume (CC7), 6 = Expr + Breath (separate curves).",
             L"0 = automatic (stable for this effect). Any other number gives its own repeatable variation.",
             L"Deepens the expression. 0 = as before. Higher values stretch the loudness curve so that its quietest moments sink further, "
             L"down to the bottom of the controller range at 100, while the loudest stay where they are. Use 40-80 for expressive Indian reed and string styles." } },
@@ -152,7 +167,7 @@ inline const FxDesc& GetFxDesc(int t) {
             L"Level that is held while the note lasts, in percent of full. 100 = no decay, 30 = a plucked sound that dies away.",
             L"Time for the loudness to fade out after the note ends. 0 = none.",
             L"How far the loudness moves, in percent of the controller range. 0 = the effect does nothing.",
-            L"Target CC: 1 = Expression (CC11), 2 = Breath (CC2), 3 = Expr + Breath, 4 = Brightness (CC74), 5 = Volume (CC7).",
+            L"Target CC: 1 = Expression (CC11), 2 = Breath (CC2), 3 = Expr + Breath (merged), 4 = Brightness (CC74), 5 = Volume (CC7), 6 = Expr + Breath (separate curves).",
             L"A note that starts less than this many milliseconds after the previous one has ended is slurred: no attack, only the decay.",
             L"Notes shorter than this (milliseconds) are not shaped: fast runs and grace notes keep their full loudness.",
             L"1 = the note is held for the Release time, so that the release is really heard (it never runs into the next note). 0 = only the controller fades." } },
@@ -261,6 +276,27 @@ inline const FxDesc& GetFxDesc(int t) {
           L"Each note gets the recorded gesture whose length, interval, swara and phrase position fit best. Useful only in user presets created with the automatic learning mode (and the factory presets learned from human playing): "
           L"it is added by learning, not from the Insert menu.",
           { L"100 = as played, 50 = half as deep.", L"0 = automatic. Any other number gives its own repeatable choice of gestures." } },
+
+        { L"ccremap", L"CC Remapper & Range Scaler", 10, -1,
+          { L"Source", L"Destination", L"In min", L"In max", L"Out min", L"Out max",
+            L"Curve (+/-)", L"Invert (1/0)", L"Keep source (1/0)", L"Skip drums (1/0)" },
+          { 11, 1, 0, 127, 0, 127, 0, 0, 0, 1 },
+          L"A small utility effect for synth and arranger compatibility. Different sound engines listen to different controllers: "
+          L"some want CC1 for dynamics, others CC11, CC2 (breath), CC74 (brightness) or channel aftertouch. It reads one controller, "
+          L"squeezes the part of its range 'In min..In max' into 'Out min..Out max' (with an optional curve, or inverted) and writes the "
+          L"result to another controller - or back to the same one to compress or clamp it. Place it at the bottom of the chain, after "
+          L"the effects that write the controller (and before the Controller Auto-Optimizer if you want the result thinned).",
+          { L"The controller that is read, chosen by name: Expression, Breath, Modulation, Volume, Brightness, Channel Aftertouch or another continuous controller.",
+            L"Where the result goes, chosen by name. The same as the Source = rescale in place. "
+            L"Existing events of the destination on that channel are replaced. Pitch bend is not part of the list: it is not a controller that synths and arrangers expect to be moved.",
+            L"Source values at or below this become 'Out min' (use it to ignore the quietest values).",
+            L"Source values at or above this become 'Out max'.",
+            L"Output value for 'In min'. Raise it to stop a controller from dropping to silence (e.g. 40).",
+            L"Output value for 'In max'. Lower it to cap the loudest value (e.g. 110).",
+            L"0 = straight line. Negative lifts the soft values (gentler dynamics), positive pushes them down (more contrast). -100 .. +100.",
+            L"1 = flip the direction (high becomes low).",
+            L"1 = also keep the original controller (a copy is written to the destination). 0 = move it.",
+            L"1 = leave the drum channel (10) untouched, 0 = process it as well." } },
     };
     return d[t];
 }
@@ -277,7 +313,7 @@ inline FxLimit GetFxLimit(int type, int k) {
         /* velocity   */ { {0, 400, 1}, {-127, 127, 1} },
         /* autophrase */ { {1, 128, 1}, {1, 256, 1}, {0.5, 64, 0.5}, {0, 100, 1}, {1, 3, 1} },
         /* humancc    */ { {0, 100, 1}, {0, 100, 1}, {0, 300, 1}, {0, 3, 1}, {0, 150, 1}, {0, 300, 1}, {0, 127, 1}, {50, 5000, 10}, {0, 100, 1}, {0, 999999, 1} },
-        /* breath     */ { {0, 100, 1}, {0, 100, 1}, {0, 100, 1}, {0, 100, 1}, {0, 1000, 5}, {0, 100, 1}, {0, 127, 1}, {1, 5, 1}, {0, 999999, 1}, {0, 100, 1} },
+        /* breath     */ { {0, 100, 1}, {0, 100, 1}, {0, 100, 1}, {0, 100, 1}, {0, 1000, 5}, {0, 100, 1}, {0, 127, 1}, {1, 6, 1}, {0, 999999, 1}, {0, 100, 1} },
         /* strum      */ { {0, 200, 1}, {1, 3, 1}, {1, 500, 1}, {0, 100, 1}, {0, 200, 1}, {0, 999999, 1}, {0, 6, 1}, {100, 4000, 20}, {30, 120, 2}, {25, 100, 5} },
         /* adsr       */ { {0, 2000, 5}, {0, 5000, 10}, {0, 100, 1}, {0, 3000, 10}, {0, 100, 1}, {1, 5, 1}, {0, 500, 5}, {0, 2000, 10}, {0, 1, 1} },
         /* rubato     */ { {50, 150, 1}, {50, 150, 1}, {50, 150, 1}, {0, 100, 1}, {0, 30, 1}, {10, 250, 5}, {0, 999999, 1} },
@@ -288,6 +324,7 @@ inline FxLimit GetFxLimit(int type, int k) {
         /* legatopedal*/ { {-50, 100, 2}, {0, 500, 10}, {0, 1, 1}, {10, 150, 5}, {50, 2000, 25}, {0, 1, 1} },
         /* shruti     */ { {-1, 11, 1}, {0, 4, 1}, {0, 200, 5}, {0, 1000, 10}, {0, 1, 1} },
         /* gesture    */ { {0, 150, 5}, {0, 999999, 1} },
+        /* ccremap    */ { {0, 128, 1}, {0, 128, 1}, {0, 127, 1}, {0, 127, 1}, {0, 127, 1}, {0, 127, 1}, {-100, 100, 5}, {0, 1, 1}, {0, 1, 1}, {0, 1, 1} },
     };
     if (type < 0 || type >= FX_COUNT || k < 0 || k >= FX_MAXP) return FxLimit{ -1e9, 1e9, 1 };
     const FxLimit l = L[type][k];
@@ -337,7 +374,7 @@ inline uint32_t StepTicksAt(const std::vector<TempoSeg>& tm, int ppq, uint32_t t
     return (uint32_t)std::max(1, RoundI(stepMs * ppq * 1000.0 / uspq));
 }
 
-// Output mode helper shared by BreathFx and AdsrFx (1=CC11, 2=CC2, 3=CC11+CC2, 4=CC74, 5=CC7).
+// Output mode helper shared by BreathFx and AdsrFx (1=CC11, 2=CC2, 3=CC11+CC2 merged, 4=CC74, 5=CC7, 6=CC11+CC2 separate).
 inline void ResolveOutputCCs(int output, int ccs[2], int& ncc) {
     ncc = 0;
     switch (output) {
@@ -346,6 +383,7 @@ inline void ResolveOutputCCs(int output, int ccs[2], int& ncc) {
     case 3: ccs[ncc++] = 11; ccs[ncc++] = 2; break;
     case 4: ccs[ncc++] = 74; break;
     case 5: ccs[ncc++] = 7;  break;
+    case 6: ccs[ncc++] = 11; ccs[ncc++] = 2; break;
     default: ccs[ncc++] = 11; break;
     }
 }
@@ -870,7 +908,10 @@ private:
             [med](const Note& n) { return std::abs((int)n.key - med) > 28; }), cn.end());
     }
 
-    struct PerNote { double msS, msE, level, phase, delay, dipC, dipMs, exitC, exitMs, exitEnd, archC, archS, archDur, fall, modStart, modPeak; };
+    struct PerNote {
+        double msS, msE, level, phase, delay, dipC, dipMs, exitC, exitMs, exitEnd, archC, archS, archDur, fall, modStart, modPeak;
+        double vibRateMult, vibDepthMult, vibAtkMs, vibRelMs, pitchLift;
+    };
 
     void GenChannel(int ch, const std::vector<Note>& cn, int ppq, const std::vector<TempoSeg>& tempo,
                     std::vector<Event>& out, uint32_t& ra, uint32_t& rb) {
@@ -881,10 +922,12 @@ private:
         if (last <= first) return;
 
         std::uniform_real_distribution<double> u01(0.0, 1.0);
-        Noise drift, phrase;
+        Noise drift, micro, vibMod, phrase;
         drift.Init(rng_, first, last, (uint32_t)(ppq * 3));
+        micro.Init(rng_, first, last, (uint32_t)std::max(1, ppq / 2));       // subtle embouchure/breath micro-drift
+        vibMod.Init(rng_, first, last, (uint32_t)std::max(1, ppq));          // slow vibrato rate & depth evolution
         phrase.Init(rng_, first, last, (uint32_t)(ppq * 2));
-        const double vibRate = 4.8 + 1.4 * u01(rng_);          // Hz
+        const double vibRate = 4.6 + 1.4 * u01(rng_);                        // base Hz (evolves per note & over time)
 
         const size_t N = cn.size();
         std::vector<PerNote> pn(N);
@@ -910,7 +953,12 @@ private:
             const double len = p.msE - p.msS;
             p.level = u01(rng_);
             p.phase = 2.0 * PI_ * u01(rng_);
-            p.delay = 200.0 + 120.0 * u01(rng_);
+            p.delay = 165.0 + 135.0 * u01(rng_);
+            p.vibRateMult  = 0.88 + 0.24 * u01(rng_);
+            p.vibDepthMult = 0.72 + 0.56 * u01(rng_);
+            p.vibAtkMs     = 260.0 + 200.0 * u01(rng_);
+            p.vibRelMs     = 110.0 + 90.0 * u01(rng_);
+            p.pitchLift    = 0.6 + 0.8 * u01(rng_);                          // slight air-pressure swell lift on long notes
             p.dipC = 0; p.dipMs = 60; p.exitC = 0; p.exitMs = 0; p.exitEnd = 0;
             p.archC = 0; p.archS = 0; p.archDur = 0; p.fall = 0; p.modStart = 0; p.modPeak = 0;
 
@@ -1000,6 +1048,7 @@ private:
         ticks.erase(std::unique(ticks.begin(), ticks.end()), ticks.end());
 
         size_t nxt = 0;
+        double vibPhase = 0.0, prevMs = TickToMs(tempo, ppq, first);
         for (uint32_t tk : ticks) {
             while (nxt < N && cn[nxt].start <= tk) nxt++;
             int cur = -1;
@@ -1007,13 +1056,28 @@ private:
                 if (cn[j - 1].end > tk) { cur = (int)(j - 1); break; }
 
             const double ms = TickToMs(tempo, ppq, tk);
-            double ramp = 0, wave = 0, frac = 0, gesture = 0, modv = 0;
+            const double dtSec = std::max(0.0, (ms - prevMs) / 1000.0);
+            prevMs = ms;
+            const double vm = vibMod.At(tk);
+            double ramp = 0, wave = 0, frac = 0, gesture = 0, modv = 0, swellPitch = 0;
             if (cur >= 0) {
                 const PerNote& p = pn[cur];
                 const double len = p.msE - p.msS, el = ms - p.msS;
                 frac = C01(el / std::max(1.0, len));
-                if (vib_ > 0 && len >= longMs_) ramp = C01((el - p.delay) / 400.0) * C01((p.msE - ms) / 150.0);
-                wave = std::sin(2.0 * PI_ * vibRate * ms / 1000.0 + p.phase);
+                // Evolving vibrato: rate drifts organically with vm and per-note personality; depth breathes asymmetrically.
+                const double instRate = vibRate * p.vibRateMult * (1.0 + 0.09 * vm + 0.06 * std::sin(PI_ * frac));
+                vibPhase += 2.0 * PI_ * instRate * dtSec;
+                if (vib_ > 0 && len >= longMs_) {
+                    const double depthBreath = p.vibDepthMult * (1.0 + 0.22 * vm);
+                    ramp = Ease(C01((el - p.delay) / p.vibAtkMs)) * C01((p.msE - ms) / p.vibRelMs) * depthBreath;
+                }
+                const double ph = vibPhase + p.phase;
+                wave = std::sin(ph) + 0.10 * std::sin(2.0 * ph + 0.45);      // subtle asymmetric vocal/wind vibrato shape
+                // Subtle air-pressure -> pitch coupling on sustained wind notes (lift gently mid-note, settle slightly at tail)
+                if (len >= 320.0 && (drift_ > 0 || vib_ > 0)) {
+                    const double baseLift = std::min(6.0, 0.35 * drift_ + 0.15 * vib_);
+                    swellPitch = baseLift * p.pitchLift * (std::sin(PI_ * std::pow(frac, 0.85)) - 0.55 * frac * frac);
+                }
                 if (p.dipC != 0.0 && el < p.dipMs) gesture += p.dipC * (1.0 - Ease(el / p.dipMs));
                 if (p.archC != 0.0 && p.archDur > 0.0 && el > p.archS && el < p.archS + p.archDur) { double u = C01((el - p.archS) / p.archDur); gesture += p.archC * std::pow(std::sin(PI_ * u), 1.3); }
                 if (p.exitC != 0.0 && p.exitMs > 0.0 && ms > p.exitEnd - p.exitMs) { double x = C01((ms - (p.exitEnd - p.exitMs)) / p.exitMs); gesture += p.exitC * Ease(x); }
@@ -1025,10 +1089,12 @@ private:
                 }
             }
             if (doBend_) {
-                double cents = drift_ * drift.At(tk) + vib_ * ramp * wave + gesture;
+                const double driftVal = drift_ * (0.72 * drift.At(tk) + 0.28 * micro.At(tk));
+                double cents = driftVal + swellPitch + vib_ * ramp * wave + gesture;
                 int v = Clamp(RoundI(8192.0 + cents * 8192.0 / (range_ * 100.0)), 0, 16383);
                 const bool moving = std::fabs(gesture) > 0.5 || std::fabs(cents) > 40.0;
-                if (lastBend < 0 || std::abs(v - lastBend) >= (moving ? 1 : 14)) { emit(tk, 0xE0, v & 0x7F, v >> 7); lastBend = v; }
+                const int thresh = moving ? 1 : (cur >= 0 ? 4 : 14);         // preserve subtle wind fluctuations while playing
+                if (lastBend < 0 || std::abs(v - lastBend) >= thresh) { emit(tk, 0xE0, v & 0x7F, v >> 7); lastBend = v; }
             }
             if (doExpr_ && (cur >= 0 || lastExpr < 0)) {
                 double level = 0.55 * 0.5 * (1.0 + phrase.At(tk)) + 0.45 * (cur >= 0 ? pn[cur].level : 0.5);
@@ -1063,7 +1129,7 @@ public:
           turb_(std::min(100.0, std::max(0.0, turbPct)) / 100.0),
           gap_(std::max(0.0, gapMs)), gapDip_(std::min(100.0, std::max(0.0, gapDipPct)) / 100.0),
           floor_(std::min(100.0, std::max(0.0, floorPct)) / 100.0),
-          velArc_(std::max(0.0, velArc)), output_(Clamp(output, 1, 5)) { SeedRng(rng_, seed); }
+          velArc_(std::max(0.0, velArc)), output_(Clamp(output, 1, 6)) { SeedRng(rng_, seed); }
 
     void Process(Track& t, const Song& s) override {
         int ccs[2] = {}, ncc = 0;
@@ -1144,7 +1210,8 @@ private:
     // Wind-controller per-note loudness envelope (0..1):
     // Connected short/medium legato notes flow continuously along the phrase arc without pumping;
     // long sustained notes (>= 400 ms) get a natural mid-note bell swell and end-of-note breath taper.
-    double Pulse(double el, double len, bool slurred, bool nextSlurred) const {
+    double Pulse(double el, double len, bool slurred, bool nextSlurred,
+                 double atkScale = 1.0, double swellExp = 0.92, double atkFloorBias = 0.0) const {
         const double p = pulse_;
         if (p <= 0.0) return 1.0;
         const double x = C01(el / std::max(1.0, len));
@@ -1154,14 +1221,15 @@ private:
             const double arch = 0.94 + 0.06 * std::sin(PI_ * x);
             return 1.0 - p * (1.0 - arch);
         }
-        const double atkMs = slurred ? std::min(22.0, len * 0.08) : std::min(50.0 * p, len * 0.15);
-        const double atkFloor = slurred ? (1.0 - 0.04 * p) : (1.0 - 0.14 * p);
+        const double baseAtk = slurred ? std::min(22.0, len * 0.08) : std::min(50.0 * p, len * 0.15);
+        const double atkMs = std::min(len * 0.28, baseAtk * atkScale);
+        const double atkFloor = C01((slurred ? (1.0 - 0.04 * p) : (1.0 - 0.14 * p)) + atkFloorBias);
         double env = 1.0;
         if (atkMs > 1.0 && el < atkMs) {
             env = atkFloor + (1.0 - atkFloor) * Ease(el / atkMs);
         } else {
             const double swellAmt = (0.06 + 0.14 * durW);
-            const double swell = std::sin(PI_ * std::pow(x, 0.92));
+            const double swell = std::sin(PI_ * std::pow(x, swellExp));
             const double body  = (1.0 - swellAmt) + swellAmt * swell;
             // Suppress end-of-note volume drop when slurring straight into the next note on short/medium notes
             const double tailDepth = nextSlurred ? (0.16 * durW) : (0.10 + 0.14 * durW);
@@ -1182,7 +1250,18 @@ private:
         if (last <= first) return;
 
         Noise fast; fast.Init(rng_, first, last, (uint32_t)std::max(1, ppq / 8));
+        Noise mid;  mid.Init(rng_, first, last, (uint32_t)std::max(1, ppq / 4));   // diaphragm breath ripple
         Noise wave; wave.Init(rng_, first, last, (uint32_t)std::max(1, ppq / 2));  // organic air-pressure drift
+        // Independent noise layers for CC2 when Output == 6 (separate CC11 & CC2 curves)
+        const bool separateCC2 = (output_ == 6);
+        std::mt19937 brRng(rng_() ^ 0x9E3779B9u);
+        Noise brFast, brMid, brWave;
+        if (separateCC2) {
+            brFast.Init(brRng, first, last, (uint32_t)std::max(1, ppq / 8));
+            brMid.Init(brRng, first, last, (uint32_t)std::max(1, ppq / 4));
+            brWave.Init(brRng, first, last, (uint32_t)std::max(1, ppq / 2));
+        }
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
 
         const size_t N = cn.size();
         std::vector<int> phraseOf(N, 0);
@@ -1193,6 +1272,7 @@ private:
             pMs1[p] = TickToMs(tempo, ppq, ph[p].t1);
         }
         std::vector<double> msS(N), msE(N), pitchN(N);
+        std::vector<double> atkScale(N), swellExp(N), atkBias(N), noteGain(N), tremPhase(N);
         std::vector<char> slurred(N, 0), nextSlurred(N, 0);
         double runEnd = -1e18;
         for (size_t i = 0; i < N; i++) {
@@ -1201,6 +1281,12 @@ private:
             pitchN[i] = hi > lo ? (double)(cn[i].key - lo) / (double)(hi - lo) : 0.5;
             slurred[i] = (i > 0 && (msS[i] - runEnd) <= 55.0) ? 1 : 0;
             runEnd = std::max(runEnd, msE[i]);
+            // Per-note articulation & chiff personality so repeated notes never share an identical curve
+            atkScale[i]  = 0.72 + 0.60 * u01(rng_);
+            swellExp[i]  = 0.78 + 0.32 * u01(rng_);
+            atkBias[i]   = (u01(rng_) - 0.5) * 0.08 * pulse_;
+            noteGain[i]  = 1.0 + (u01(rng_) - 0.5) * 0.10 * std::max(0.25, turb_);
+            tremPhase[i] = 2.0 * PI_ * u01(rng_);
         }
         for (size_t i = 0; i + 1 < N; i++) {
             nextSlurred[i] = ((msS[i + 1] - msE[i]) <= 55.0 && phraseOf[i + 1] == phraseOf[i]) ? 1 : 0;
@@ -1225,7 +1311,8 @@ private:
             const double x = C01((msS[i] - pMs0[pi]) / std::max(1.0, pMs1[pi] - pMs0[pi]));
             const double arc = std::sin(PI_ * std::pow(x, 1.25));
             const double lp = C01(0.55 + 0.45 * arc + 0.18 * (pitchN[i] - 0.5));
-            return (1.0 - arc_ * 0.55 * (1.0 - lp)) * Pulse(0.0, msE[i] - msS[i], slurred[i] != 0, nextSlurred[i] != 0);
+            return (1.0 - arc_ * 0.55 * (1.0 - lp)) * Pulse(0.0, msE[i] - msS[i], slurred[i] != 0, nextSlurred[i] != 0,
+                                                             atkScale[i], swellExp[i], atkBias[i]) * noteGain[i];
         };
         struct Samp { uint32_t tk; double level, air, exprWave; bool played; };
         std::vector<Samp> smp;
@@ -1268,12 +1355,31 @@ private:
                 double lp = C01(0.55 + 0.45 * arc + 0.18 * (pitchN[cur] - 0.5));
                 double lPhrase = 1.0 - arc_ * 0.55 * (1.0 - lp);
                 el = ms - msS[cur];
-                level = lPhrase * Pulse(el, msE[cur] - msS[cur], slurred[cur] != 0, nextSlurred[cur] != 0);
+                const double noteLen = msE[cur] - msS[cur];
+                level = lPhrase * Pulse(el, noteLen, slurred[cur] != 0, nextSlurred[cur] != 0,
+                                        atkScale[cur], swellExp[cur], atkBias[cur]) * noteGain[cur];
                 lastLvl = level;
             }
-            // Organic air-pressure fluctuation: applied smoothly to CC11 (and CC74/7), plus chiff on CC2
-            const double exprWave = cur >= 0 ? turb_ * (0.16 * wave.At(tk) + 0.04 * fast.At(tk)) : 0.0;
-            const double air      = cur >= 0 ? turb_ * (0.10 * wave.At(tk) + 0.05 * fast.At(tk) + 0.10 * std::exp(-std::max(0.0, el) / 45.0)) : 0.0;
+            // Multi-rate organic air-pressure fluctuation: slow drift + diaphragm ripple + fast breath turbulence + chiff
+            const double sustW = (cur >= 0) ? C01((msE[cur] - msS[cur] - 350.0) / 350.0) : 0.0;
+            const double breathTrem = (cur >= 0 && sustW > 0.0) ? 0.035 * sustW * std::sin(2.0 * PI_ * 4.7 * ms / 1000.0 + tremPhase[cur]) : 0.0;
+            double exprWave = 0.0, air = 0.0;
+            if (cur >= 0) {
+                if (separateCC2) {
+                    const double nLen = std::max(1.0, msE[cur] - msS[cur]);
+                    const double nx = C01(el / nLen);
+                    // Smooth macro Expression contour (CC11)
+                    exprWave = turb_ * (0.08 * wave.At(tk));
+                    // Distinct Breath contour (CC2): sharper chiff attack, stronger air swell & independent turbulence
+                    const double chiffAtk = 0.22 * std::exp(-std::max(0.0, el) / 32.0);
+                    const double airSwell = 0.14 * std::sin(PI_ * std::pow(nx, 0.85)) - 0.07;
+                    air = turb_ * (0.16 * brWave.At(tk) + 0.14 * brMid.At(tk) + 0.10 * brFast.At(tk) + breathTrem) + pulse_ * (chiffAtk + airSwell);
+                } else {
+                    exprWave = turb_ * (0.14 * wave.At(tk) + 0.08 * mid.At(tk) + 0.04 * fast.At(tk) + breathTrem);
+                    const double chiffEnv = (0.08 + 0.06 * noteGain[cur]) * std::exp(-std::max(0.0, el) / (38.0 + 18.0 * atkScale[cur]));
+                    air = turb_ * (0.11 * wave.At(tk) + 0.07 * mid.At(tk) + 0.05 * fast.At(tk) + chiffEnv + breathTrem);
+                }
+            }
             smp.push_back(Samp{ tk, level, air, exprWave, played });
             any = true;
         }
@@ -2575,6 +2681,71 @@ private:
     bool blendPB_;
 };
 
+// ------------------------------------------------- CC Remapper & Range Scaler
+// Reads one continuous controller of every channel, rescales / curves it and writes it to another one.
+// Controller numbers 0-127 are MIDI CCs, 128 = Channel Aftertouch.  (Pitch bend is a different kind of message and is not remapped.)
+class CcRemapFx : public IEffect {
+public:
+    CcRemapFx(int src, int dst, double inMin, double inMax, double outMin, double outMax, double curve,
+              bool invert, bool keep, bool skipDrums)
+        : src_(Clamp(src, 0, 128)), dst_(Clamp(dst, 0, 128)),
+          inMin_(Clamp(RoundI(inMin), 0, 127)), inMax_(Clamp(RoundI(inMax), 0, 127)),
+          outMin_(Clamp(RoundI(outMin), 0, 127)), outMax_(Clamp(RoundI(outMax), 0, 127)),
+          gamma_(std::pow(2.0, std::max(-100.0, std::min(100.0, curve)) / 50.0)),
+          invert_(invert), keep_(keep), skip_(skipDrums) {}
+
+    void Process(Track& t, const Song&) override {
+        const bool inPlace = (src_ == dst_);
+        bool has[16] = {};
+        bool any = false;
+        for (const Event& e : t.events)
+            if (e.IsChannel() && Is(e, src_) && !(skip_ && e.Channel() == 9)) { has[e.Channel()] = true; any = true; }
+        if (!any) return;
+        SortTrack(t);
+        std::vector<Event> out;
+        out.reserve(t.events.size() + 16);
+        int last[16];
+        for (int c = 0; c < 16; c++) last[c] = -1;
+        for (const Event& e : t.events) {
+            if (e.IsChannel() && has[e.Channel()]) {
+                const int ch = e.Channel();
+                if (Is(e, src_)) {
+                    if (keep_ && !inPlace) out.push_back(e);
+                    const int v = Map(Read(e));
+                    if (v != last[ch]) {
+                        Event n; n.tick = e.tick;
+                        if (dst_ == 128) { n.status = (uint8_t)(0xD0 | ch); n.d1 = (uint8_t)v; n.d2 = 0; }
+                        else             { n.status = (uint8_t)(0xB0 | ch); n.d1 = (uint8_t)dst_; n.d2 = (uint8_t)v; }
+                        out.push_back(n);
+                        last[ch] = v;
+                    }
+                    continue;
+                }
+                if (!inPlace && Is(e, dst_)) continue;           // whatever the destination held on this channel is replaced
+            }
+            out.push_back(e);
+        }
+        t.events = std::move(out);
+    }
+
+private:
+    static bool Is(const Event& e, int kind) {
+        const int hi = e.status & 0xF0;
+        if (kind == 128) return hi == 0xD0;
+        return hi == 0xB0 && e.d1 == kind;
+    }
+    static int Read(const Event& e) { return (e.status & 0xF0) == 0xD0 ? (int)e.d1 : (int)e.d2; }
+    int Map(int v) const {
+        double x = (inMax_ > inMin_) ? C01((double)(v - inMin_) / (double)(inMax_ - inMin_)) : (v >= inMin_ ? 1.0 : 0.0);
+        if (invert_) x = 1.0 - x;
+        x = std::pow(x, gamma_);
+        return Clamp(RoundI((double)outMin_ + (double)(outMax_ - outMin_) * x), 0, 127);
+    }
+    int src_, dst_, inMin_, inMax_, outMin_, outMax_;
+    double gamma_;
+    bool invert_, keep_, skip_;
+};
+
 // Ready-made ADSR shapes (Presets > ADSR envelope styles).  Parameters in the order of the effect:
 // attack ms, decay ms, sustain %, release ms, depth %, output, legato gap ms, min note ms, hold.
 struct AdsrStyle { const wchar_t* name; double p[9]; };
@@ -2614,6 +2785,7 @@ inline std::unique_ptr<IEffect> MakeEffect(int type, const double* p) {
     case FX_DRUMGROOVE:  return std::unique_ptr<IEffect>(new DrumGrooveFx(RoundI(p[0]), RoundI(p[1]), p[2], p[3], p[4], p[5], p[6], p[7], (unsigned)RoundI(p[8]), p[9] != 0));
     case FX_LEGATOPEDAL: return std::unique_ptr<IEffect>(new LegatoPedalFx(p[0], p[1], p[2] != 0, p[3], p[4], p[5] != 0));
     case FX_SHRUTI:      return std::unique_ptr<IEffect>(new ShrutiFx(RoundI(p[0]), RoundI(p[1]), p[2], p[3], p[4] != 0));
+    case FX_CCREMAP:     return std::unique_ptr<IEffect>(new CcRemapFx(RoundI(p[0]), RoundI(p[1]), p[2], p[3], p[4], p[5], p[6], p[7] != 0, p[8] != 0, p[9] != 0));
     }
     return nullptr;
 }
@@ -2792,6 +2964,31 @@ inline void ApplyZones(Track& t, const Song& ctx, const FxZones& zones, double i
         uint32_t t0 = 0, t1 = 0;
         ZoneTicks(ctx, z.fromBar, z.toBar, t0, t1);
         ChainFx fx(z.chain, intensityPct);
+        ProcessRange(t, ctx, fx, t0, t1);
+    }
+}
+
+#include "fx/fx_overrides.h"
+
+// Runs a chain using a per-bar Intensity % curve when OVL_INT points exist, otherwise flat intensityPct.
+inline void ApplyChainWithIntensityCurve(Track& t, const Song& ctx, const FxChain& chain,
+                                         double fallbackIntensityPct, const TrackOverrides& ov) {
+    if (!ov.HasLane(OVL_INT)) {
+        ApplyChain(t, ctx, chain, fallbackIntensityPct);
+        return;
+    }
+    int num = 4, den = 4; GetTimeSig(ctx, num, den);
+    const uint32_t barTicks = (uint32_t)std::max(1, ctx.ppq * 4 / std::max(1, den) * num);
+    const uint32_t endTk = std::max(t.endTick, ctx.EndTick());
+    const int nBars = std::max(1, (int)((endTk + barTicks - 1) / barTicks));
+    TrackOverrides sortedOv = ov;
+    sortedOv.ClampAndSort(OVL_INT);
+    for (int bar = 0; bar < nBars; ++bar) {
+        const uint32_t t0 = (uint32_t)bar * barTicks;
+        const uint32_t t1 = (uint32_t)(bar + 1) * barTicks;
+        const uint32_t mid = t0 + barTicks / 2;
+        const double inten = sortedOv.EvalAt(OVL_INT, mid, fallbackIntensityPct);
+        ChainFx fx(chain, inten);
         ProcessRange(t, ctx, fx, t0, t1);
     }
 }

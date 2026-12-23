@@ -1,3 +1,66 @@
+# Rubato v2.0.0 — Change Log & Documentation Tracker
+
+## v2.0.0 Highlights
+
+### Version & Metadata
+* Bumped `version.h`, `Rubato.rc` (`FILEVERSION`/`PRODUCTVERSION` `2.0.0.0`), and `README.md` to **`v2.0.0`**.
+
+### Inspector Expression Editing Suite (`inspector.h`, `main.cpp`)
+* **Note Overlay Behind the Inspector:** Displays faint horizontal note bars (scaled across the track's key range) directly behind the curve canvas so *meends*, scoops, and breath dips line up accurately to exact note start/end ticks.
+* **`Ctrl+Click` to Start New Curve:** When no segment is actively being edited, plain clicks on empty canvas never drop stray points—use **`Ctrl+Click`** to start a new curve (then plain clicks continue it until `Esc` or right-click end).
+* **Rectangular Marquee Selection, Copy/Paste & Smooth:** Drag across empty canvas when idle to draw a selection rectangle capturing any points inside it; use **`Ctrl+C` / `Ctrl+V`** (or right-click) to copy/paste into any bar with fresh `seg` IDs, **`Delete`** to remove selected points, or **Smooth segment** (cosine ease).
+* **Freehand Pencil Draw (`Alt + drag`):** Hold `Alt` and drag across the Inspector canvas to sketch a continuous expression curve; auto-simplifies dense points into clean editable handles (RDP-style tolerance) on release as its own independent segment.
+
+---
+
+# Rubato v1.9.0 — Change Log & Documentation Tracker
+
+## v1.9.0 Highlights
+
+### Expandable Inspector Lane & Interactive Graphical Curve Editor (`inspector.h`, `fx/fx_overrides.h`, `main.cpp`)
+* **Collapsible Lower Inspector Pane (`RubatoInspectorPane`):** Starts **collapsed** (`26 px` bar) with a quick **`▲`/`▼`** toggle button that expands/collapses back to the **last height the user resized it to** (draggable horizontal splitter, `110–600 px`, saved in `Rubato.ini`).
+* **Before / After Diff Overlay (`Diff`):** Displays original (dashed grey) vs. processed (lane color) curves with `AlphaBlend` delta shading across `PITCH`, `EXP (CC11)`, `MOD (CC1)`, `BREATH (CC2)`, `VOL (CC7)`, `VEL`, and `INT %`.
+* **Non-Destructive Mouse-Editable Control Points:** Click empty canvas to add points, drag to move (`Shift` snaps to center), right-click for `Delete point` / `Linear ramp` / `Step / hold` / `Clear active lane`, or press `Delete` to remove the selected point.
+* **Per-Bar `Intensity %` Curve (`INT %`):** Scales expressive FX depth per bar inside `ApplyChainWithIntensityCurve`, replacing the flat whole-track scalar when curve points exist.
+* **Non-Destructive Export vs. Apply:** **Export MIDI** exports the full preview (effects + curve overrides) *without* baking or clearing; only **Apply All FXs** makes them permanent and clears overrides.
+* **`.rpj` Persistence:** Saves/loads edited points via backward-compatible `ovr=<track>;<lane>;<tick>;<value>;<mode>` lines.
+
+### Portable `Rubato.ini` & Modularity (`settings.h`, `favorites.h`, `fx/fx_overrides.h`)
+* Added portable **`Rubato.ini`** next to `Rubato.exe` for Favorites, Recent files, and Inspector preferences (with one-time migration from `HKCU\Software\Rubato` and `%APPDATA%\Rubato\Rubato.ini` fallback if read-only).
+* Modularized non-destructive curve overrides into platform-independent `Rubato/fx/fx_overrides.h` and the Inspector UI into `Rubato/inspector.h`.
+
+### Undo / Redo Expansion (`main.cpp`)
+* Expanded `MAX_UNDO_STEPS` from `10` → **`100`**, capturing and restoring graphical curve `overrides` on every point add/move/delete/mode-change/clear.
+
+---
+
+# Rubato v1.8.0 — Change Log & Documentation Tracker
+
+## v1.8.0 Highlights
+
+### Wind Instrument Organic Fluctuations (`midi_fx.h`, `main.cpp`)
+* **`HumanControllersFx`:** Replaced constant-rate pure sine vibrato with continuous phase-integrated evolving vibrato (per-note rate/depth personality, slow organic rate & depth modulation, asymmetrical onset/release envelope, subtle 2nd-harmonic waveform asymmetry), added multi-rate embouchure micro-drift (`ppq/2` layered with `ppq*3`), added subtle air-pressure-coupled pitch lift on sustained notes, and lowered active-note pitch-bend quantization threshold (`14` → `4`) so delicate 2–8c fluctuations are emitted smoothly.
+* **`BreathFx`:** Added a medium-rate diaphragm ripple noise layer (`ppq/4`) alongside slow drift (`ppq*2`) and fast turbulence (`ppq/8`), added per-note attack/chiff/swell-shape randomization and slight per-note gain variation so repeated notes never share identical robotic envelopes, and added subtle breath micro-tremolo on sustained notes (`>= 350 ms`).
+* **Wind / Reed / Ethnic Presets:** Tuned drift, vibrato, and turbulence defaults on Western and Indian wind/reed presets (`Bansuri`, `Flute`, `Alto/Baritone Sax`, `Clarinet`, `English horn`, `Oboe`, `Nadaswaram`) while keeping studio/soft presets restrained.
+* **Bansuri Calibration (50 Raga MIDIs):** Measured `D:\Rubato\sampleIndian\LIB\Clips\Bansuri\Ragas` — CC11 carries all dynamics (0–105, avg 47.0, 0 CC2 events), velocity stays flat (~80), and continuous pitch bend (`|PB|` avg 86.5c, ±200c range) carries ornaments (`< 85 ms` grace notes avg 0.78%). Updated the 3 Bansuri presets with `gapDip=90`, `floor=98–100`, `velArc=0–4`, `glide=68–72`, and leaner `mod=34–38`.
+* **New Western Flute Style Presets (7):** Added alphabetically under `Wind - flutes and pipes`: `Flute - Blues (bent & gritty)`, `Flute - Classical (orchestral pure)`, `Flute - Country (warm fiddle-like)`, `Flute - Folk / Celtic (cuts, dry)`, `Flute - Jazz (swung & scoops)`, `Flute - Pop (clean studio hook)`, and `Flute - Rock (driving & bright)`.
+* **Cross-Instrument Ethnic Calibration:** Scanned `Bansuri High/Sharp`, `Nadaswaram`, `Shehnai`, `Surnaii`, `Sarod`, `Sitar`, `Surbahar`, `Veena`, `Aahs`, `Sargam`, and `Swarmandal` in `D:\Rubato\sampleIndian\LIB\Clips\`. Refined `Nadaswaram` and `Shehnai` presets (`gapMs=65`, `gapDip=84–88`, `velArc=12–16`, `mod=52–58` for wide reed velocity & `0–116` CC11 breath drops) and trimmed `Sitar` `mod` (`40–45 → 24–26`) to reflect its sparse CC1 vs `Veena` (`683` CC1 events/clip).
+* **New Ethnic Presets (`Surbahar`, `Surnaii`, staged for next version):** Added `Surbahar - deep bass meend` (plucked bass *meend* with zero CC11, no added grace notes, and sparse CC1) and `Surnaii - folk reed & gamaka` (active CC11/CC2 breath expression, 38 ms *kan-swar* phrase-start ornaments, moderate CC1, and wind *meend*) under `Ethnic`, guarded by `#if defined(RUBATO_ENABLE_NEXT_ETHNIC_PRESETS)` (commented out in `version.h`).
+
+### Per-Track A/B Bypass (`main.cpp`)
+* Added an **`A/B`** column (column 7, right after `FX`) on every track strip: **`B`** (green) = processed with FX, **`A`** (orange) = bypassed to original raw track, **`--`** (grey) = no active FX on track.
+* Works live during playback, persists in `.rpj` project files (backward-compatible 8th field on `track=` lines), and is preserved in Undo/Redo snapshots. Global `Bypass FX` remains available.
+
+### Redo Support (`Ctrl+Y`) (`main.cpp`)
+* Added a 10-step `redo` stack mirroring `undo` (cleared on new edit, MIDI open, or project load).
+* Added **`ID_REDO`**, **Edit > Redo (`Ctrl+Y`)**, `Ctrl+Y` accelerator, and unified `CaptureSnapshot()` / `ApplySnapshot()` helpers for Apply, Delete track, Korg channel move, and Loop seam fix.
+
+### Housekeeping
+* Updated `README.md` and `CHANGELOG.md` to `v1.8.0`.
+* Moved stray backup files (`midi_fx (2).h`, `Rubato_v1.7.0*.zip`) into `_archive\`.
+
+---
+
 # Rubato v1.7.0 — Change Log & Documentation Tracker
 
 This file tracks all DSP engine upgrades, new effects, preset revisions, and UI additions made in v1.7.0 so the User Guide (`Rubato_User_Guide_v1.7.0.pdf`) can be updated cleanly once all features are finalized.

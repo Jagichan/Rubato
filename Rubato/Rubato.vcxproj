@@ -103,9 +103,14 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="factory_gestures.h" />
+    <ClInclude Include="favorites.h" />
+    <ClInclude Include="fx\fx_overrides.h" />
+    <ClInclude Include="inspector.h" />
     <ClInclude Include="midi_core.h" />
     <ClInclude Include="midi_fx.h" />
     <ClInclude Include="player.h" />
+    <ClInclude Include="presets_factory.h" />
+    <ClInclude Include="settings.h" />
     <ClInclude Include="version.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
