@@ -1,21 +1,17 @@
-# Rubato
-Rubato is a premium Windows utility designed to give your MIDI a pulse.
+<p align="center"><img src="icon.png" width="128" alt="Rubato icon"></p>
 
-# Rubato  (version 1.7.0)
+# Rubato  (version 2.0.0)
+
 *Because music happens between the lines.*
 
-Designed and Engineered : O.Jagannatha Rao (JagiChan)
+Designed and Engineered: Jagannatha Rao (JagiChan) - Coded using Claude AI: Model Sonnet 5.5
 
-Coded and tested : Manually + Claude AI (Sonnet 5.5) + Gemini Pro 3.1
+**Price:** Hippyware, free for private and commercial use.
 
-Splash screen, icons and some text write-up including this readme was created using ChatGPT.
+**License:** Open source MIT licensed (see LICENSE, https://opensource.org/license/mit). Clone it, fork it, rip it apart,
+rebuild it, I don't care. If you find a bug, open an issue. If you want to add a feature, PRs are welcome.
 
-Acknowledgements : Many thanks to Google, OpenAI & Anthropic for providing such powerful AI development platforms. https://www.anthropic.com/ and https://openai.com/
-
-**License:** Open source GNU licensed (see LICENSE, https://www.gnu.org/licenses/gpl-3.0.txt). Clone it, fork it, rip it apart, rebuild it.
-If you find a bug, open an issue. If you want to add a feature, just do it and inform me and I'll merge it or else you can wait for me to implement it.
-
-**Source code:** The whole thing is on GitHub: https://github.com/Jagichan/Rubato/
+**Source code:** It's Open Source, Go Break It. The whole thing is on GitHub: https://github.com/Rubato/
 
 If you like it: https://buymeacoffee.com/jagichan
 
@@ -26,7 +22,7 @@ until you press **Apply All FXs**.
 ## Build
 Open `Rubato.sln` in Visual Studio 2019 / 2022 / 2026 (workload "Desktop development with C++"), choose
 **Release | x64**, Ctrl+Shift+B, run with Ctrl+F5.  Output: `bin\x64\Release\Rubato.exe` (static CRT).
-Command line: `build.bat [Release|Debug] [x64|x86]`.
+Command line: `build.bat [Release|Debug] [x64|x86]`.  `Rubato.Tests` = console tests of the MIDI engine.
 
 ## Using it
 1. **Open** a MIDI file (or drag it onto the window).  A format 0 file (all channels in one track) is split into a
@@ -36,17 +32,15 @@ Command line: `build.bat [Release|Debug] [x64|x86]`.
    Open the folder icon to pick an instrument preset (Wind, Reed, Brass, Strings, Plucked, Keys and voice, General),
    or press **Insert** to add single effects.  Click a parameter box to read what it does in the box below.
 3. **Play** to listen - playback restarts by itself when you change a parameter.  **Bypass FX** = A/B with the original.
-4. **Apply All FXs** bakes the chain into the song (Undo available).  **Save As** exports what you see and hear.
+4. **Apply All FXs** bakes the chain into the song (**Undo** `Ctrl+Z` / **Redo** `Ctrl+Y` available).  **Save As** exports what you see and hear.
 
-### Track list columns
-| Column | | 
+### Track list
+| Column | |
 |---|---|
 | Mute / Solo | buttons, work while playing |
-| Ch / Patch | channel and General MIDI instrument name.  
-
-**Click the Patch box** to pick another instrument from the 128 General MIDI sounds (16 families); it is heard at once and saved with Save As.  
-Orange = changed from the file, "As in the file" undoes it |
+| Ch / Patch | channel and General MIDI instrument name.  **Click the Patch box** to pick another instrument from the 128 General MIDI sounds (16 families); it is heard at once and saved with Save As.  Orange = changed from the file, "As in the file" undoes it |
 | FX | opens the chain dialog (blue = effects active) |
+| A/B | per-track bypass toggle to audit effects individually (`B` = processed, `A` = original raw track), works live during playback |
 | Vol / Pan | sliders: drag with the mouse, double-click resets (orange = changed from the file) |
 
 Drag the **dividers in the column header** to resize the columns.  The chain dialog can be resized too.
@@ -61,7 +55,7 @@ Drag the **dividers in the column header** to resize the columns.  The chain dia
 
 ### MFX Chain columns
 | Column | Meaning |
-|--------|---|
+|---|---|
 | N | order in the chain (top to bottom) |
 | Mute | click: bypass this effect |
 | FX | effect name |
@@ -90,17 +84,17 @@ Drag the **dividers in the column header** to resize the columns.  The chain dia
   recovering in ~60 ms; controller resolution ~8 ms.  (The -200 cent spikes once per bar are already in the raw file.)
 * **Guitar**: pick dip of about -60 cents on every note (~45 ms), long fret glides of -100...-150 cents into upward
   leaps, modulation bells (up to ~115) starting ~40 % into long notes and fading by the end, velocities pulled toward 96.
-The two "matches the reference sample" presets reproduce these.  Presets for other instruments are built from other reference files and
-behaviours plus playing practice (sax scoops and fall-offs, violin vibrato and portamento, accordion bellows ...).
+The two "matches the reference sample" presets reproduce these.  Presets for other instruments are built from these
+behaviours plus playing practice (sax scoops and fall-offs, violin vibrato and portamento, accordion bellows ...);
+send Modeler screenshots of other instrument presets to refine them.
 
 ## Layout
     Rubato.sln, LICENSE, build.bat, icon.png
     Rubato/        midi_core.h  song model, SMF reader/writer, tempo map     (no Windows code)
                    midi_fx.h    effects, phrase detection, chains, ranges   (no Windows code)
                    player.h     winmm playback (selection loop, live volume/pan)
-                   version.h    the version details of the program
-                   factory_gestures.h  the factory tuned presets based on human played instrument 
                    main.cpp     window, multi-track view, MFX Chain dialog, presets, About
                    Rubato.rc, rubato.ico   application icon and version information
-    Rubato_demo_midi/  The raw midi files which can be used to test the various effects.       
-    Presets/       (created next to Rubato.exe when you save a preset; *.rps text files)
+    Rubato.Tests/  console tests for midi_core.h / midi_fx.h
+    samples/       the reference files processed with the matching presets, and your song with the flute preset
+    Presets/       (created next to Rubato.exe when you save a preset; *.mfxp text files)
